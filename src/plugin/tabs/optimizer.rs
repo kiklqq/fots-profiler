@@ -1,0 +1,236 @@
+//! `Profiler -> Optimizer` sub-tab rendered through `fots_modloader_abi::UiApi`.
+
+use super::super::host_ui::HostUi;
+use crate::gc_tuner::{GcMode, MIN_GC_TIME_SLICE_MS, UI_MAX_GC_TIME_SLICE_MS};
+use crate::optimizations::{OptConfig, OptPreset};
+use crate::rendering::{
+    self, DlssMode, FrameSettingKind, RenderCommand, MAX_LIGHT_FADE_DISTANCE_M,
+};
+use crate::stats::UiSnapshot;
+use std::sync::atomic::Ordering;
+
+pub(super) fn draw_subtab_optimizer(ui: &HostUi<'_>, snap: &UiSnapshot, cfg: &OptConfig) {
+    let r = &snap.rendering;
+    let active_preset = cfg.active_preset();
+
+    ui.horizontal(|ui| {
+        ui.label("Preset:");
+        for preset in OptPreset::SELECTABLE {
+            if ui.selectable_tab(preset.label(), active_preset == preset) {
+                cfg.apply_preset(preset);
+                rendering::enqueue(RenderCommand::ApplyPreset(preset));
+            }
+        }
+        if ui.button("Restore Vanilla") {
+            cfg.restore_vanilla();
+            rendering::enqueue(RenderCommand::RestoreVanilla);
+        }
+    });
+    ui.separator();
+
+    ui.heading("1. Smart Shadows, SECTR & Light Fade");
+    if ui.atomic_checkbox(
+        &cfg.smart_shadows_auto,
+        "Auto Smart Shadows (OnEnable static lights + nearest-N dynamic)",
+    ) {
+        cfg.set_preset(OptPreset::Custom);
+        if cfg.smart_shadows_auto.load(Ordering::Relaxed) {
+            rendering::enqueue(RenderCommand::ApplySmartShadowsNow);
+        }
+    }
+
+    let mut nearest_n = cfg
+        .smart_shadows_nearest_n
+        .load(Ordering::Relaxed)
+        .clamp(0, 4);
+    if ui.slider_i32("Nearest Dynamic Lights", &mut nearest_n, 0, 4) {
+        cfg.set_preset(OptPreset::Custom);
+        cfg.smart_shadows_nearest_n
+            .store(nearest_n.clamp(0, 4), Ordering::Relaxed);
+    }
+
+    let mut light_fade = cfg.light_fade_distance();
+    if ui.slider_f32(
+        "Light Fade Distance (m)",
+        &mut light_fade,
+        0.0,
+        MAX_LIGHT_FADE_DISTANCE_M,
+    ) {
+        cfg.set_preset(OptPreset::Custom);
+        cfg.set_light_fade_distance(light_fade);
+        rendering::enqueue(RenderCommand::SetLightFadeDistance(light_fade));
+    }
+
+    if ui.atomic_checkbox(
+        &cfg.sectr_cull_shadows_off,
+        "SECTR CullShadows = 0 (skip off-sector shadow un-culling)",
+    ) {
+        cfg.set_preset(OptPreset::Custom);
+        let disable = cfg.sectr_cull_shadows_off.load(Ordering::Relaxed);
+        rendering::enqueue(RenderCommand::SetSectrCullShadowsOff(disable));
+    }
+
+    ui.label(&format!(
+        "Ship Lights: {} | Dynamic: {} | Cached: {} | Disabled: {} | Faded: {} | SECTR: {}/{}",
+        r.lights.total_lights,
+        r.lights.shadows_every_frame,
+        r.lights.shadows_on_enable,
+        r.lights.shadows_disabled,
+        r.light_fade_applied_count,
+        r.sectr_cull_shadows_disabled_count,
+        r.sectr_cameras_total
+    ));
+
+    ui.horizontal(|ui| {
+        if ui.button("Apply Smart Shadows Now") {
+            rendering::enqueue(RenderCommand::ApplySmartShadowsNow);
+        }
+        if ui.button("Restore Vanilla (EveryFrame)") {
+            cfg.set_preset(OptPreset::Custom);
+            rendering::enqueue(RenderCommand::RestoreShadowsEveryFrame);
+        }
+        if ui.button("Refresh") {
+            rendering::enqueue(RenderCommand::RefreshInspector);
+        }
+    });
+
+    ui.horizontal(|ui| {
+        ui.label("Shadow Resolution:");
+        for (opt, label) in [
+            (None, "Default"),
+            (Some(512i32), "512"),
+            (Some(1024i32), "1024"),
+        ] {
+            if ui.selectable_tab(label, r.shadow_resolution_override == opt) {
+                cfg.set_preset(OptPreset::Custom);
+                rendering::enqueue(RenderCommand::SetShadowResolution(opt));
+            }
+        }
+    });
+
+    ui.separator();
+
+    ui.heading("2. Offscreen Skinning (Opt-In)");
+    ui.horizontal(|ui| {
+        if ui.atomic_checkbox(
+            &cfg.auto_offscreen_skinning,
+            "Auto Disable Offscreen Skinning (after scene load)",
+        ) && cfg.auto_offscreen_skinning.load(Ordering::Relaxed)
+        {
+            rendering::enqueue(RenderCommand::DisableOffscreenSkinning);
+        }
+        if ui.button("Apply Now") {
+            rendering::enqueue(RenderCommand::DisableOffscreenSkinning);
+        }
+        if r.offscreen_skinning_disabled_count > 0 {
+            ui.label(&format!("({} meshes)", r.offscreen_skinning_disabled_count));
+        }
+    });
+
+    ui.separator();
+
+    ui.horizontal(|ui| {
+        ui.heading("3. NVIDIA DLSS");
+        let status = r.dlss_status_label();
+        if !r.dlss_detected {
+            ui.colored_label(240, 160, 80, &status);
+        } else if r.dlss_mode != DlssMode::Off && r.dlss_camera_can_render {
+            ui.colored_label(95, 220, 120, &status);
+        } else {
+            ui.label(&status);
+        }
+    });
+    ui.horizontal(|ui| {
+        for mode in DlssMode::ALL {
+            if ui.selectable_tab(mode.label(), r.dlss_mode == mode) {
+                cfg.set_preset(OptPreset::Custom);
+                rendering::enqueue(RenderCommand::SetDlssMode(mode));
+            }
+        }
+    });
+
+    ui.separator();
+
+    ui.heading("4. HDRP Visual Effects");
+    for kind in FrameSettingKind::ALL {
+        let mut enabled = r.frame_settings.get(kind);
+        if ui.checkbox(kind.label(), &mut enabled) {
+            cfg.set_preset(OptPreset::Custom);
+            rendering::enqueue(RenderCommand::SetFrameSetting {
+                field: kind,
+                enabled,
+            });
+        }
+    }
+
+    ui.separator();
+
+    ui.heading("5. Engine Cleanup & CPU Fixes");
+    if ui.atomic_checkbox(
+        &cfg.fix_detect_operables,
+        "Fix DetectOperables Churn (+0xB08 250ms debounce)",
+    ) {
+        cfg.set_preset(OptPreset::Custom);
+    }
+    if ui.atomic_checkbox(&cfg.optimize_npcs, "Optimize NPCs (PlayerManager)") {
+        cfg.set_preset(OptPreset::Custom);
+        let en = cfg.optimize_npcs.load(Ordering::Relaxed);
+        rendering::enqueue(RenderCommand::SetOptimizeNpcs(en));
+    }
+    let mut disable_logs = cfg.drop_all_unity_logs.load(Ordering::Relaxed)
+        && cfg.drop_unity_exception_logs.load(Ordering::Relaxed);
+    if ui.checkbox("Disable Unity Logs", &mut disable_logs) {
+        cfg.drop_all_unity_logs
+            .store(disable_logs, Ordering::Relaxed);
+        cfg.drop_unity_exception_logs
+            .store(disable_logs, Ordering::Relaxed);
+    }
+    ui.atomic_checkbox(&cfg.silence_grove_bt_print, "Silence Grove.BTBase::Print");
+    ui.atomic_checkbox(&cfg.skip_missing_watchfiles, "Fix WatchFiles");
+    ui.atomic_checkbox(&cfg.high_bg_load_priority, "High Background Load Priority");
+    if ui.atomic_checkbox(&cfg.throttle_reflection_probes, "Throttle ReflectionProbes") {
+        cfg.set_preset(OptPreset::Custom);
+    }
+    ui.atomic_checkbox(&cfg.prefetch_actors_asset, "Prefetch Actors Asset");
+
+    ui.separator();
+    ui.heading("6. Garbage Collector (Boehm)");
+    let cur_gc_mode = cfg.gc_mode();
+    ui.horizontal(|ui| {
+        ui.label("GC Mode:");
+        for mode in GcMode::ALL {
+            if ui.selectable_tab(mode.label(), cur_gc_mode == mode) {
+                cfg.set_preset(OptPreset::Custom);
+                cfg.set_gc_mode(mode);
+            }
+        }
+    });
+    let mut gc_slice_ms = cfg
+        .gc_time_slice_ms()
+        .clamp(MIN_GC_TIME_SLICE_MS, UI_MAX_GC_TIME_SLICE_MS);
+    if ui.slider_f32(
+        "GC Time Slice (ms)",
+        &mut gc_slice_ms,
+        MIN_GC_TIME_SLICE_MS,
+        UI_MAX_GC_TIME_SLICE_MS,
+    ) {
+        cfg.set_preset(OptPreset::Custom);
+        cfg.set_gc_time_slice_ms(gc_slice_ms);
+    }
+    if let Some(gc) = snap.gc {
+        let inc = if gc.incremental { "ON" } else { "OFF" };
+        ui.label(&format!(
+            "Live GC: {:.1}/{:.1} MiB | Inc: {} ({:.1} ms) | Mode: {}",
+            gc.used_mib(),
+            gc.heap_mib(),
+            inc,
+            gc.time_slice_ms(),
+            gc.mode.label()
+        ));
+    }
+
+    if !r.last_action.is_empty() {
+        ui.separator();
+        ui.label(&format!("Status: {}", r.last_action));
+    }
+}

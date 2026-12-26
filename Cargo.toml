@@ -1,0 +1,31 @@
+[package]
+name = "fots-profiler"
+version = "0.0.1"
+edition = "2021"
+license = "MIT"
+authors = ["kiklqq"]
+description = "Live performance profiler, telemetry overlay, and runtime optimizer mod for Flight of the Swallow"
+repository = "https://github.com/kiklqq/fots-profiler"
+
+[lib]
+name = "profiler"
+crate-type = ["cdylib"]
+
+[dependencies]
+fots-modloader-abi = { git = "https://github.com/kiklqq/fots-modloader" }
+fots-modloader-sdk = { git = "https://github.com/kiklqq/fots-modloader" }
+fots-modloader-il2cpp = { git = "https://github.com/kiklqq/fots-modloader" }
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_Kernel",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Performance",
+    "Win32_System_SystemServices",
+    "Win32_System_Threading",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+] }

@@ -1,0 +1,371 @@
+//! Pure-Rust rendering types, Smart Shadows nearest-N ranking, and scene auto-apply debounce.
+
+use crate::optimizations::OptPreset;
+
+/// Debounce delay after scene load / light array change so scene init completes before auto-apply.
+pub const AUTO_APPLY_DEBOUNCE_SEC: f64 = 1.0;
+/// Gentle main-thread re-evaluation interval for nearest-N dynamic shadow lights.
+pub const NEAREST_EVAL_INTERVAL_SEC: f64 = 0.5;
+/// Shadow fade distance multiplier relative to light fade distance (`shadowFade = fade * 0.85`).
+pub const SHADOW_FADE_RATIO: f32 = 0.85;
+/// Maximum configurable light fade distance in meters (0.0 = vanilla).
+pub const MAX_LIGHT_FADE_DISTANCE_M: f32 = 120.0;
+
+/// Verified HDRP visual effect `FrameSettingsField` bit indices (from `dump.cs` `TypeDefIndex: 787`).
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
+pub enum FrameSettingKind {
+    Volumetrics,
+    ContactShadows,
+    Ssr,
+    Ssao,
+    SubsurfaceScattering,
+    LowResTransparent,
+    DepthPrepassWithDeferredRendering,
+    MotionBlur,
+    DepthOfField,
+    Decals,
+    Distortion,
+}
+
+impl FrameSettingKind {
+    pub const ALL: [FrameSettingKind; 11] = [
+        Self::Volumetrics,
+        Self::ContactShadows,
+        Self::Ssr,
+        Self::Ssao,
+        Self::SubsurfaceScattering,
+        Self::LowResTransparent,
+        Self::DepthPrepassWithDeferredRendering,
+        Self::MotionBlur,
+        Self::DepthOfField,
+        Self::Decals,
+        Self::Distortion,
+    ];
+
+    /// Exact `FrameSettingsField` enum integer value.
+    #[inline]
+    pub const fn bit_index(self) -> u32 {
+        match self {
+            Self::DepthPrepassWithDeferredRendering => 1,
+            Self::Decals => 12,
+            Self::Distortion => 14,
+            Self::LowResTransparent => 18,
+            Self::ContactShadows => 21,
+            Self::Ssr => 23,
+            Self::Ssao => 24,
+            Self::Volumetrics => 28,
+            Self::SubsurfaceScattering => 46,
+            Self::DepthOfField => 81,
+            Self::MotionBlur => 82,
+        }
+    }
+
+    #[inline]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Volumetrics => "Volumetrics",
+            Self::ContactShadows => "ContactShadows",
+            Self::Ssr => "SSR",
+            Self::Ssao => "SSAO",
+            Self::SubsurfaceScattering => "SubsurfaceScattering",
+            Self::LowResTransparent => "LowResTransparent",
+            Self::DepthPrepassWithDeferredRendering => "DepthPrepassWithDeferred",
+            Self::MotionBlur => "MotionBlur",
+            Self::DepthOfField => "DepthOfField",
+            Self::Decals => "Decals",
+            Self::Distortion => "Distortion",
+        }
+    }
+}
+
+/// Snapshot of the 11 controlled HDRP visual effect `FrameSettingsField` flags.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub struct FrameSettingsState {
+    pub volumetrics: bool,
+    pub contact_shadows: bool,
+    pub ssr: bool,
+    pub ssao: bool,
+    pub subsurface_scattering: bool,
+    pub low_res_transparent: bool,
+    pub depth_prepass_with_deferred: bool,
+    pub motion_blur: bool,
+    pub depth_of_field: bool,
+    pub decals: bool,
+    pub distortion: bool,
+}
+
+impl Default for FrameSettingsState {
+    fn default() -> Self {
+        Self::all_vanilla_on()
+    }
+}
+
+impl FrameSettingsState {
+    /// Vanilla-like full-quality HDRP effects (all FX enabled, full-res transparents).
+    pub const fn all_vanilla_on() -> Self {
+        Self {
+            volumetrics: true,
+            contact_shadows: true,
+            ssr: true,
+            ssao: true,
+            subsurface_scattering: true,
+            low_res_transparent: false,
+            depth_prepass_with_deferred: true,
+            motion_blur: true,
+            depth_of_field: true,
+            decals: true,
+            distortion: true,
+        }
+    }
+
+    #[inline]
+    pub const fn get(&self, kind: FrameSettingKind) -> bool {
+        match kind {
+            FrameSettingKind::Volumetrics => self.volumetrics,
+            FrameSettingKind::ContactShadows => self.contact_shadows,
+            FrameSettingKind::Ssr => self.ssr,
+            FrameSettingKind::Ssao => self.ssao,
+            FrameSettingKind::SubsurfaceScattering => self.subsurface_scattering,
+            FrameSettingKind::LowResTransparent => self.low_res_transparent,
+            FrameSettingKind::DepthPrepassWithDeferredRendering => self.depth_prepass_with_deferred,
+            FrameSettingKind::MotionBlur => self.motion_blur,
+            FrameSettingKind::DepthOfField => self.depth_of_field,
+            FrameSettingKind::Decals => self.decals,
+            FrameSettingKind::Distortion => self.distortion,
+        }
+    }
+
+    #[inline]
+    pub fn set(&mut self, kind: FrameSettingKind, enabled: bool) {
+        match kind {
+            FrameSettingKind::Volumetrics => self.volumetrics = enabled,
+            FrameSettingKind::ContactShadows => self.contact_shadows = enabled,
+            FrameSettingKind::Ssr => self.ssr = enabled,
+            FrameSettingKind::Ssao => self.ssao = enabled,
+            FrameSettingKind::SubsurfaceScattering => self.subsurface_scattering = enabled,
+            FrameSettingKind::LowResTransparent => self.low_res_transparent = enabled,
+            FrameSettingKind::DepthPrepassWithDeferredRendering => {
+                self.depth_prepass_with_deferred = enabled;
+            }
+            FrameSettingKind::MotionBlur => self.motion_blur = enabled,
+            FrameSettingKind::DepthOfField => self.depth_of_field = enabled,
+            FrameSettingKind::Decals => self.decals = enabled,
+            FrameSettingKind::Distortion => self.distortion = enabled,
+        }
+    }
+}
+
+/// DLSS quality selection applied to `HDRenderPipelineAsset` + `HDAdditionalCameraData`.
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Default)]
+pub enum DlssMode {
+    #[default]
+    Off,
+    /// `deepLearningSuperSamplingQuality = 2` (Maximum Quality).
+    Quality,
+    /// `deepLearningSuperSamplingQuality = 1` (Balanced).
+    Balanced,
+    /// `deepLearningSuperSamplingQuality = 0` (Maximum Performance).
+    Performance,
+}
+
+impl DlssMode {
+    /// UI display order: `Off` / `Quality` / `Balanced` / `Performance`.
+    pub const ALL: [DlssMode; 4] = [Self::Off, Self::Quality, Self::Balanced, Self::Performance];
+
+    #[inline]
+    pub const fn quality_value(self) -> Option<u32> {
+        match self {
+            Self::Off => None,
+            Self::Performance => Some(0),
+            Self::Balanced => Some(1),
+            Self::Quality => Some(2),
+        }
+    }
+
+    #[inline]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::Quality => "Quality",
+            Self::Balanced => "Balanced",
+            Self::Performance => "Performance",
+        }
+    }
+}
+
+/// Live counts from `Proto.GameManager.lights` (`+0x478`: `Util.HDLight[]`).
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct LightInspectorStats {
+    pub total_lights: u32,
+    pub shadows_every_frame: u32,
+    pub shadows_on_enable: u32,
+    pub shadows_on_demand: u32,
+    pub shadows_disabled: u32,
+}
+
+/// Immutable snapshot of Smart Shadows, SECTR, DLSS, HDRP visual effects, and skinning state.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct RenderingSnapshot {
+    pub lights: LightInspectorStats,
+    pub smart_shadows_active: bool,
+    pub smart_shadows_dynamic_count: u32,
+    pub camera_found: bool,
+    pub frame_settings: FrameSettingsState,
+    pub custom_rendering_settings: bool,
+    pub dlss_mode: DlssMode,
+    /// True when `HDDynamicResolutionPlatformCapabilities::get_DLSSDetected()` returns true.
+    pub dlss_detected: bool,
+    /// Live `HDAdditionalCameraData.cameraCanRenderDLSS` (`+0xB8`).
+    pub dlss_camera_can_render: bool,
+    /// True when `HDRenderPipelineAsset` has `dynamicResolutionSettings.enabled` and `enableDLSS`.
+    pub dlss_pipeline_enabled: bool,
+    /// `None` = vanilla default, `Some(512)` or `Some(1024)` = safe override.
+    pub shadow_resolution_override: Option<i32>,
+    /// Active light fade distance cap in meters (`0.0` = vanilla).
+    pub light_fade_distance: f32,
+    /// Number of non-nearest ship lights currently capped with fade/volumetric culling.
+    pub light_fade_applied_count: u32,
+    /// Number of alive `SECTR_CullingCamera` instances enumerated via `SECTR_CullingCamera::get_All`.
+    pub sectr_cameras_total: u32,
+    /// Number of `SECTR_CullingCamera` instances with `CullShadows (+0x121) == 0`.
+    pub sectr_cull_shadows_disabled_count: u32,
+    /// Live `PlayerManager.optimizeNpcs` (`+0x53C`) state.
+    pub optimize_npcs_active: bool,
+    pub offscreen_skinning_disabled_count: u32,
+    pub last_action: String,
+}
+
+impl RenderingSnapshot {
+    /// Human-readable live DLSS status string for UI and Markdown snapshots.
+    pub fn dlss_status_label(&self) -> String {
+        if !self.dlss_detected {
+            return "DLSS: Unavailable".to_string();
+        }
+        if self.dlss_mode == DlssMode::Off {
+            return "DLSS: Off (Detected)".to_string();
+        }
+        if self.dlss_camera_can_render && self.dlss_pipeline_enabled {
+            format!("DLSS: Active ({})", self.dlss_mode.label())
+        } else if self.dlss_pipeline_enabled {
+            format!("DLSS: Configured ({})", self.dlss_mode.label())
+        } else {
+            format!("DLSS: Pending ({})", self.dlss_mode.label())
+        }
+    }
+}
+
+/// Commands queued from the DX11 render thread and executed strictly on the Unity main thread.
+#[derive(Debug, Copy, Clone, PartialEq)]
+pub enum RenderCommand {
+    RefreshInspector,
+    ApplyPreset(OptPreset),
+    RestoreVanilla,
+    ApplySmartShadowsNow,
+    RestoreShadowsEveryFrame,
+    /// `None` = Default (disable override), `Some(512 | 1024)` = safe shadow resolution override.
+    SetShadowResolution(Option<i32>),
+    SetLightFadeDistance(f32),
+    SetSectrCullShadowsOff(bool),
+    SetFrameSetting {
+        field: FrameSettingKind,
+        enabled: bool,
+    },
+    SetDlssMode(DlssMode),
+    SetOptimizeNpcs(bool),
+    DisableOffscreenSkinning,
+}
+
+/// Pure-Rust candidate record for deterministic nearest-N dynamic shadow light selection.
+#[derive(Debug, Copy, Clone, PartialEq)]
+pub struct LightCandidate {
+    pub id: usize,
+    pub pos: [f32; 3],
+}
+
+/// Select up to `max_dynamic` shadow-casting lights closest to `camera_pos` by squared distance.
+///
+/// Non-finite coordinates are ignored; ties break deterministically by `id`.
+pub fn select_nearest_n_lights(
+    camera_pos: [f32; 3],
+    candidates: &[LightCandidate],
+    max_dynamic: usize,
+) -> Vec<usize> {
+    if max_dynamic == 0 || !camera_pos.iter().all(|v| v.is_finite()) {
+        return Vec::new();
+    }
+    let cx = camera_pos[0] as f64;
+    let cy = camera_pos[1] as f64;
+    let cz = camera_pos[2] as f64;
+
+    let mut scored: Vec<(f64, usize)> = candidates
+        .iter()
+        .filter(|c| c.pos.iter().all(|v| v.is_finite()))
+        .map(|c| {
+            let dx = (c.pos[0] as f64) - cx;
+            let dy = (c.pos[1] as f64) - cy;
+            let dz = (c.pos[2] as f64) - cz;
+            (dx * dx + dy * dy + dz * dz, c.id)
+        })
+        .collect();
+
+    scored.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    scored
+        .into_iter()
+        .take(max_dynamic)
+        .map(|(_, id)| id)
+        .collect()
+}
+
+/// Pure-Rust debounce helper that arms a one-shot auto-apply timer whenever a scene loads
+/// or the `GameManager.lights` array identity/count changes to a non-empty list.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct SceneAutoApplyTracker {
+    applied_signature: Option<(usize, usize)>,
+    pending_due_sec: Option<f64>,
+    seen_scene_gen: u64,
+}
+
+impl SceneAutoApplyTracker {
+    /// Advance tracker state on main thread; returns `true` when the 1s debounce has matured
+    /// and auto preset / Smart Shadows should execute now.
+    pub fn poll(
+        &mut self,
+        now_sec: f64,
+        scene_gen: u64,
+        lights_sig: Option<(usize, usize)>,
+        debounce_sec: f64,
+    ) -> bool {
+        if scene_gen != self.seen_scene_gen {
+            self.seen_scene_gen = scene_gen;
+            self.applied_signature = None;
+            self.pending_due_sec = Some(now_sec + debounce_sec);
+            return false;
+        }
+
+        let Some((ptr, count)) = lights_sig.filter(|&(_, c)| c > 0) else {
+            return false;
+        };
+
+        let sig = (ptr, count);
+        if self.applied_signature != Some(sig) && self.pending_due_sec.is_none() {
+            self.pending_due_sec = Some(now_sec + debounce_sec);
+            return false;
+        }
+
+        if let Some(due) = self.pending_due_sec {
+            if now_sec >= due {
+                self.pending_due_sec = None;
+                self.applied_signature = Some(sig);
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn mark_applied(&mut self, lights_sig: Option<(usize, usize)>) {
+        if let Some(sig) = lights_sig.filter(|&(_, c)| c > 0) {
+            self.applied_signature = Some(sig);
+        }
+        self.pending_due_sec = None;
+    }
+}

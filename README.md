@@ -1,0 +1,31 @@
+# fots-profiler
+
+Live performance profiler, telemetry overlay, and runtime optimizer plugin (`profiler.dll`) for **Flight of the Swallow**, built on [`fots-modloader`](https://github.com/kiklqq/fots-modloader).
+
+> **Compatibility:** Tested on **Flight of the Swallow v0.23**; no guarantee of compatibility with other game versions.
+>
+> *Unofficial project — not affiliated with, endorsed by, or associated with the original creator of Flight of the Swallow.*
+
+## Features & How It Works
+
+- **Frame-pacing & engine telemetry:** Samples 256-frame rolling FPS / 1% lows / p50 / p95 / max frame times, Release `Unity.Profiling.ProfilerRecorder` counters, `GC.CollectionCount(0)` spike tracking, and 12 QPC method probes over verified non-ICF `GameAssembly.dll` RVAs.
+- **Live runtime optimizations:** Toggleable HDRP Smart Shadows & light inspector, SECTR culling helpers, Auto Offscreen Skinning, DLSS / resolution scale controls, `DetectOperables` throttling, incremental GC tuning, and background asset prefetch presets inside the `F9` overlay **Profiler** tab.
+- **Markdown benchmark snapshots:** Saves formatted before/after delta reports directly to `Mods/data/profiler/perf-snapshot.md` for reproducible performance comparisons.
+
+## Installation
+
+1. Install [`fots-modloader`](https://github.com/kiklqq/fots-modloader) ([Download latest](https://github.com/kiklqq/fots-modloader/releases/latest)) (`FotS_Modded.exe` + `modloader.dll`) in your game root.
+2. Download `profiler.dll` from the **[Latest Release](https://github.com/kiklqq/fots-profiler/releases/latest)** and copy it into `<GameRoot>/Mods/profiler.dll`.
+3. Launch `FotS_Modded.exe` and press **`F9`** to open the **Profiler** tab.
+
+## Building from Source
+
+```powershell
+cargo build --release
+```
+
+Output DLL: `target/release/profiler.dll`.
+
+## License
+
+MIT — Copyright (c) 2026 kiklqq.
