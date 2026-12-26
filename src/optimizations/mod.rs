@@ -6,21 +6,21 @@ pub mod presets;
 #[cfg(test)]
 mod tests;
 
-pub use detect_operables::{OperableDebounceTracker, DETECT_OPERABLES_DEBOUNCE_MS};
+pub use detect_operables::{DETECT_OPERABLES_DEBOUNCE_MS, OperableDebounceTracker};
 pub use hooks::{
     install_hooks, install_hooks_with_host, maybe_start_asset_prefetch, remove_hooks,
     resolve_il2cpp_icall, sync_background_loading_priority_on_main_thread,
 };
-pub use presets::{OptPreset, PresetSpec, PRESET_BALANCED, PRESET_PERFORMANCE, PRESET_QUALITY};
+pub use presets::{OptPreset, PRESET_BALANCED, PRESET_PERFORMANCE, PRESET_QUALITY, PresetSpec};
 
 #[cfg(test)]
 use hooks::{
-    detour_internal_log, detour_internal_log_exception, ORIG_INTERNAL_LOG,
-    ORIG_INTERNAL_LOG_EXCEPTION, UNITY_LOG_OPTION_NO_STACKTRACE,
+    ORIG_INTERNAL_LOG, ORIG_INTERNAL_LOG_EXCEPTION, UNITY_LOG_OPTION_NO_STACKTRACE,
+    detour_internal_log, detour_internal_log_exception,
 };
 
 use crate::gc_tuner::{
-    GcMode, DEFAULT_GC_TIME_SLICE_MS, MAX_GC_TIME_SLICE_MS, MIN_GC_TIME_SLICE_MS,
+    DEFAULT_GC_TIME_SLICE_MS, GcMode, MAX_GC_TIME_SLICE_MS, MIN_GC_TIME_SLICE_MS,
 };
 use crate::rendering::MAX_LIGHT_FADE_DISTANCE_M;
 use crate::stats::ActiveFlagsSnapshot;

@@ -1,4 +1,4 @@
-//! Standalone `fots-modloader-abi` plugin (`Mods/profiler.dll`) loaded by `fots-modloader`.
+//! Standalone `fots-abi` plugin (`Mods/profiler.dll`) loaded by `fots-loader`.
 //!
 //! Registers ONE clean top-level `"Profiler"` tab with 3 sub-tabs (`Overview`, `Optimizer`,
 //! `Hotspots`), wires `on_scene_loaded` / `on_active_scene_changed` for Auto Smart Shadows +
@@ -15,14 +15,14 @@ use crate::stats;
 use core::ffi::{c_char, c_void};
 use core::mem::size_of;
 use fots_modloader_abi::{
-    HostApi, PluginCallbacks, PluginInfo, UiApi, FOTS_ABI_VERSION, LOG_ERROR, LOG_INFO,
-    PLUGIN_FLAG_RUNTIME_INIT,
+    FOTS_ABI_VERSION, HostApi, LOG_ERROR, LOG_INFO, PLUGIN_FLAG_RUNTIME_INIT, PluginCallbacks,
+    PluginInfo, UiApi,
 };
 use fots_modloader_il2cpp::Il2CppApi;
-use fots_modloader_sdk::safety::guard_ffi;
 use fots_modloader_sdk::HostLog;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use fots_modloader_sdk::safety::guard_ffi;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use windows_sys::Win32::Foundation::HMODULE;
 
 const PLUGIN_NAME_NUL: &[u8] = b"profiler\0";
@@ -175,112 +175,115 @@ unsafe extern "C" fn plugin_on_application_quit(_user_data: *mut c_void) {
 
 // --- Exported fots-abi Entrypoints ---
 
-/// Return static ABI metadata for `fots-modloader`.
+/// Return static ABI metadata for `fots-loader`.
 ///
 /// # Safety
 /// Returns a pointer to a static immutable `PluginInfo` valid for the lifetime of the DLL.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn fots_plugin_info() -> *const PluginInfo {
     &PLUGIN_INFO as *const PluginInfo
 }
 
-/// Initialize the profiler plugin against `fots-modloader`'s [`HostApi`].
+/// Initialize the profiler plugin against `fots-loader`'s [`HostApi`].
 ///
 /// # Safety
 /// `host` must be null or point to a valid [`HostApi`] matching [`FOTS_ABI_VERSION`]
 /// whose function pointers remain valid until [`fots_plugin_shutdown`].
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn fots_plugin_init(host: *const HostApi) -> i32 {
-    guard_ffi("fots_plugin_init", -1, || {
-        if host.is_null() {
-            return -1;
-        }
-        let host_val = *host;
-        if host_val.abi_version != FOTS_ABI_VERSION {
-            return -2;
-        }
-        if (host_val.struct_size as usize) < size_of::<HostApi>() {
-            return -3;
-        }
-
-        let _ = HOST_API.set(SyncHostApi(host_val));
-        HOST_LOG.attach(host_val.log);
-
-        if PLUGIN_INITIALIZED
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
-            return 0;
-        }
-        PLUGIN_CLEANED_UP.store(false, Ordering::Release);
-
-        let ga_base = (host_val.game_assembly_base)();
-        if ga_base == 0 {
-            host_log(
-                LOG_ERROR,
-                "GameAssembly.dll base is zero during fots_plugin_init",
-            );
-            PLUGIN_INITIALIZED.store(false, Ordering::Release);
-            return -4;
-        }
-
-        if let Err(e) = Il2CppApi::init_global(ga_base as HMODULE) {
-            host_log(LOG_ERROR, &format!("Il2CppApi::init_global failed: {e}"));
-            PLUGIN_INITIALIZED.store(false, Ordering::Release);
-            return -5;
-        }
-
-        optimizations::set_client_ai_suppress_hook(plugin_suppress_client_ai);
-        sync_shared_client_ai_flag();
-
-        let (opt_count, probe_count) = match crate::init_with_host_hooks(ga_base, host_val.hooks) {
-            Ok(counts) => counts,
-            Err(e) => {
-                host_log(LOG_ERROR, &format!("failed to install host hooks: {e}"));
-                PLUGIN_INITIALIZED.store(false, Ordering::Release);
-                return -6;
+    unsafe {
+        guard_ffi("fots_plugin_init", -1, || {
+            if host.is_null() {
+                return -1;
             }
-        };
+            let host_val = *host;
+            if host_val.abi_version != FOTS_ABI_VERSION {
+                return -2;
+            }
+            if (host_val.struct_size as usize) < size_of::<HostApi>() {
+                return -3;
+            }
 
-        let tab_id = (host_val.register_ui_tab)(
-            TAB_PROFILER_NUL.as_ptr() as *const c_char,
-            tabs::tab_draw_profiler,
-            core::ptr::null_mut(),
-        );
-        if tab_id == 0 {
-            host_log(LOG_ERROR, "register_ui_tab(Profiler) returned 0");
-        }
+            let _ = HOST_API.set(SyncHostApi(host_val));
+            HOST_LOG.attach(host_val.log);
 
-        let callbacks = PluginCallbacks {
-            on_scene_loaded: Some(plugin_on_scene_loaded),
-            on_active_scene_changed: Some(plugin_on_active_scene_changed),
-            on_update: Some(plugin_on_update),
-            on_application_quit: Some(plugin_on_application_quit),
-            ..PluginCallbacks::default()
-        };
-        let cb_id = (host_val.register_callbacks)(&callbacks);
-        if cb_id == 0 {
-            host_log(LOG_ERROR, "register_callbacks returned 0");
-            crate::shutdown_runtime();
-            PLUGIN_INITIALIZED.store(false, Ordering::Release);
-            return -7;
-        }
+            if PLUGIN_INITIALIZED
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+            {
+                return 0;
+            }
+            PLUGIN_CLEANED_UP.store(false, Ordering::Release);
 
-        host_log(
-            LOG_INFO,
-            &format!(
-                "profiler v0.3.0 initialized via HostApi at GameAssembly 0x{ga_base:X} (opt_hooks={opt_count}, probe_hooks={probe_count}, tabs=1)"
-            ),
-        );
-        0
-    })
+            let ga_base = (host_val.game_assembly_base)();
+            if ga_base == 0 {
+                host_log(
+                    LOG_ERROR,
+                    "GameAssembly.dll base is zero during fots_plugin_init",
+                );
+                PLUGIN_INITIALIZED.store(false, Ordering::Release);
+                return -4;
+            }
+
+            if let Err(e) = Il2CppApi::init_global(ga_base as HMODULE) {
+                host_log(LOG_ERROR, &format!("Il2CppApi::init_global failed: {e}"));
+                PLUGIN_INITIALIZED.store(false, Ordering::Release);
+                return -5;
+            }
+
+            optimizations::set_client_ai_suppress_hook(plugin_suppress_client_ai);
+            sync_shared_client_ai_flag();
+
+            let (opt_count, probe_count) =
+                match crate::init_with_host_hooks(ga_base, host_val.hooks) {
+                    Ok(counts) => counts,
+                    Err(e) => {
+                        host_log(LOG_ERROR, &format!("failed to install host hooks: {e}"));
+                        PLUGIN_INITIALIZED.store(false, Ordering::Release);
+                        return -6;
+                    }
+                };
+
+            let tab_id = (host_val.register_ui_tab)(
+                TAB_PROFILER_NUL.as_ptr() as *const c_char,
+                tabs::tab_draw_profiler,
+                core::ptr::null_mut(),
+            );
+            if tab_id == 0 {
+                host_log(LOG_ERROR, "register_ui_tab(Profiler) returned 0");
+            }
+
+            let callbacks = PluginCallbacks {
+                on_scene_loaded: Some(plugin_on_scene_loaded),
+                on_active_scene_changed: Some(plugin_on_active_scene_changed),
+                on_update: Some(plugin_on_update),
+                on_application_quit: Some(plugin_on_application_quit),
+                ..PluginCallbacks::default()
+            };
+            let cb_id = (host_val.register_callbacks)(&callbacks);
+            if cb_id == 0 {
+                host_log(LOG_ERROR, "register_callbacks returned 0");
+                crate::shutdown_runtime();
+                PLUGIN_INITIALIZED.store(false, Ordering::Release);
+                return -7;
+            }
+
+            host_log(
+                LOG_INFO,
+                &format!(
+                    "profiler v0.3.0 initialized via HostApi at GameAssembly 0x{ga_base:X} (opt_hooks={opt_count}, probe_hooks={probe_count}, tabs=1)"
+                ),
+            );
+            0
+        })
+    }
 }
 
 /// Shut down the profiler plugin cleanly.
 ///
 /// # Safety
 /// Must be called from a normal thread after [`fots_plugin_init`] has returned.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn fots_plugin_shutdown() {
     guard_ffi("fots_plugin_shutdown", (), || {
         plugin_cleanup();

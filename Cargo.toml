@@ -1,7 +1,7 @@
 [package]
 name = "fots-profiler"
 version = "0.0.1"
-edition = "2021"
+edition = "2024"
 license = "MIT"
 authors = ["kiklqq"]
 description = "Live performance profiler, telemetry overlay, and runtime optimizer mod for Flight of the Swallow"

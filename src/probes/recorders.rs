@@ -114,23 +114,26 @@ fn gc_tracker() -> &'static Mutex<GcGen0Tracker> {
 }
 
 unsafe fn find_category_id(module_base: usize, target_name: &str, fallback: u16) -> u16 {
-    let get_desc: FnGetCategoryDescInjected = core::mem::transmute(
-        (module_base + rvas::PROFILER_UNSAFE_GET_CATEGORY_DESC_INJECTED.method.rva)
-            as *const c_void,
-    );
-    for id in 0u16..64u16 {
-        let mut desc = ProfilerCategoryDescription::default();
-        get_desc(id, &mut desc, core::ptr::null());
-        if !desc.name_utf8.is_null() && desc.name_utf8_len > 0 && desc.name_utf8_len < 128 {
-            let bytes = core::slice::from_raw_parts(desc.name_utf8, desc.name_utf8_len as usize);
-            if let Ok(name) = core::str::from_utf8(bytes) {
-                if name.eq_ignore_ascii_case(target_name) {
+    unsafe {
+        let get_desc: FnGetCategoryDescInjected = core::mem::transmute(
+            (module_base + rvas::PROFILER_UNSAFE_GET_CATEGORY_DESC_INJECTED.method.rva)
+                as *const c_void,
+        );
+        for id in 0u16..64u16 {
+            let mut desc = ProfilerCategoryDescription::default();
+            get_desc(id, &mut desc, core::ptr::null());
+            if !desc.name_utf8.is_null() && desc.name_utf8_len > 0 && desc.name_utf8_len < 128 {
+                let bytes =
+                    core::slice::from_raw_parts(desc.name_utf8, desc.name_utf8_len as usize);
+                if let Ok(name) = core::str::from_utf8(bytes)
+                    && name.eq_ignore_ascii_case(target_name)
+                {
                     return desc.id;
                 }
             }
         }
+        fallback
     }
-    fallback
 }
 
 unsafe fn start_single_recorder(
@@ -139,66 +142,73 @@ unsafe fn start_single_recorder(
     category_id: u16,
     stat_name: &str,
 ) -> Option<u64> {
-    let mut stat_handle: u64 = 0;
-    match lookup {
-        HandleLookupFn::Unmanaged(f) => {
-            f(
-                &category_id,
-                stat_name.as_ptr(),
-                stat_name.len() as i32,
-                &mut stat_handle,
-            );
+    unsafe {
+        let mut stat_handle: u64 = 0;
+        match lookup {
+            HandleLookupFn::Unmanaged(f) => {
+                f(
+                    &category_id,
+                    stat_name.as_ptr(),
+                    stat_name.len() as i32,
+                    &mut stat_handle,
+                );
+            }
+            HandleLookupFn::Managed(f) => {
+                let managed_str = Il2CppString::new(stat_name).ok()?;
+                f(&category_id, managed_str.as_ptr(), &mut stat_handle);
+            }
         }
-        HandleLookupFn::Managed(f) => {
-            let managed_str = Il2CppString::new(stat_name).ok()?;
-            f(&category_id, managed_str.as_ptr(), &mut stat_handle);
+        if stat_handle == 0 || stat_handle == u64::MAX {
+            return None;
         }
-    }
-    if stat_handle == 0 || stat_handle == u64::MAX {
-        return None;
-    }
 
-    let create: FnRecorderCreateInjected = core::mem::transmute(
-        (module_base + rvas::PROFILER_RECORDER_CREATE_INJECTED.method.rva) as *const c_void,
-    );
-    let get_valid: FnRecorderGetValidInjected = core::mem::transmute(
-        (module_base + rvas::PROFILER_RECORDER_GET_VALID_INJECTED.method.rva) as *const c_void,
-    );
+        let create: FnRecorderCreateInjected = core::mem::transmute(
+            (module_base + rvas::PROFILER_RECORDER_CREATE_INJECTED.method.rva) as *const c_void,
+        );
+        let get_valid: FnRecorderGetValidInjected = core::mem::transmute(
+            (module_base + rvas::PROFILER_RECORDER_GET_VALID_INJECTED.method.rva) as *const c_void,
+        );
 
-    let mut recorder_handle: u64 = 0;
-    create(
-        &stat_handle,
-        1,
-        PROFILER_RECORDER_OPT_DEFAULT_START,
-        &mut recorder_handle,
-        core::ptr::null(),
-    );
-    if recorder_handle == 0 || !get_valid(&mut recorder_handle, core::ptr::null()) {
-        return None;
+        let mut recorder_handle: u64 = 0;
+        create(
+            &stat_handle,
+            1,
+            PROFILER_RECORDER_OPT_DEFAULT_START,
+            &mut recorder_handle,
+            core::ptr::null(),
+        );
+        if recorder_handle == 0 || !get_valid(&mut recorder_handle, core::ptr::null()) {
+            return None;
+        }
+        Some(recorder_handle)
     }
-    Some(recorder_handle)
 }
 
 unsafe fn read_recorder(module_base: usize, slot: &mut Option<u64>) -> i64 {
-    let Some(mut handle) = *slot else {
-        return 0;
-    };
-    let get_valid: FnRecorderGetValidInjected = core::mem::transmute(
-        (module_base + rvas::PROFILER_RECORDER_GET_VALID_INJECTED.method.rva) as *const c_void,
-    );
-    if !get_valid(&mut handle, core::ptr::null()) {
-        *slot = None;
-        return 0;
+    unsafe {
+        let Some(mut handle) = *slot else {
+            return 0;
+        };
+        let get_valid: FnRecorderGetValidInjected = core::mem::transmute(
+            (module_base + rvas::PROFILER_RECORDER_GET_VALID_INJECTED.method.rva) as *const c_void,
+        );
+        if !get_valid(&mut handle, core::ptr::null()) {
+            *slot = None;
+            return 0;
+        }
+        let get_last: FnRecorderGetLastValueInjected = core::mem::transmute(
+            (module_base + rvas::PROFILER_RECORDER_GET_LAST_VALUE_INJECTED.method.rva)
+                as *const c_void,
+        );
+        get_last(&mut handle, core::ptr::null())
     }
-    let get_last: FnRecorderGetLastValueInjected = core::mem::transmute(
-        (module_base + rvas::PROFILER_RECORDER_GET_LAST_VALUE_INJECTED.method.rva) as *const c_void,
-    );
-    get_last(&mut handle, core::ptr::null())
 }
 
 unsafe fn release_recorder(module_base: usize, slot: &mut Option<u64>) {
-    if let Some(mut handle) = slot.take() {
-        if handle != 0 {
+    unsafe {
+        if let Some(mut handle) = slot.take()
+            && handle != 0
+        {
             let control: FnRecorderControlInjected = core::mem::transmute(
                 (module_base + rvas::PROFILER_RECORDER_CONTROL_INJECTED.method.rva)
                     as *const c_void,
@@ -209,23 +219,25 @@ unsafe fn release_recorder(module_base: usize, slot: &mut Option<u64>) {
 }
 
 unsafe fn sample_gc_gen0_on_main_thread(module_base: usize) -> (u32, u64, u64) {
-    if module_base == 0 {
-        return (0, 0, 0);
+    unsafe {
+        if module_base == 0 {
+            return (0, 0, 0);
+        }
+        let gc_count: FnGcCollectionCount = core::mem::transmute(
+            (module_base + rvas::SYSTEM_GC_COLLECTION_COUNT.method.rva) as *const c_void,
+        );
+        let cur = gc_count(0, core::ptr::null()).max(0);
+        let mut tracker = gc_tracker().lock().unwrap_or_else(|e| e.into_inner());
+        let delta = match tracker.prev_count {
+            Some(prev) if cur >= prev => (cur - prev) as u32,
+            _ => 0,
+        };
+        tracker.prev_count = Some(cur);
+        if delta > 0 {
+            tracker.spikes = tracker.spikes.saturating_add(1);
+        }
+        (delta, cur as u64, tracker.spikes)
     }
-    let gc_count: FnGcCollectionCount = core::mem::transmute(
-        (module_base + rvas::SYSTEM_GC_COLLECTION_COUNT.method.rva) as *const c_void,
-    );
-    let cur = gc_count(0, core::ptr::null()).max(0);
-    let mut tracker = gc_tracker().lock().unwrap_or_else(|e| e.into_inner());
-    let delta = match tracker.prev_count {
-        Some(prev) if cur >= prev => (cur - prev) as u32,
-        _ => 0,
-    };
-    tracker.prev_count = Some(cur);
-    if delta > 0 {
-        tracker.spikes = tracker.spikes.saturating_add(1);
-    }
-    (delta, cur as u64, tracker.spikes)
 }
 
 /// Lazily initialize verified Release `Unity.Profiling.ProfilerRecorder` handles on the Unity main thread.
@@ -233,18 +245,19 @@ unsafe fn sample_gc_gen0_on_main_thread(module_base: usize) -> (u32, u64, u64) {
 /// # Safety
 /// Must only be called on the Unity main thread after `il2cpp_init`.
 pub unsafe fn ensure_recorders_on_main_thread(module_base: usize) {
-    if module_base == 0 {
-        return;
-    }
-    if RECORDERS_INIT_ATTEMPTED
-        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-        .is_err()
-    {
-        return;
-    }
+    unsafe {
+        if module_base == 0 {
+            return;
+        }
+        if RECORDERS_INIT_ATTEMPTED
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
 
-    guard_ffi("profiler_recorders_init", (), || {
-        let lookup = if let Some(ptr) = resolve_il2cpp_icall(
+        guard_ffi("profiler_recorders_init", (), || {
+            let lookup = if let Some(ptr) = resolve_il2cpp_icall(
             module_base,
             b"Unity.Profiling.LowLevel.Unsafe.ProfilerRecorderHandle::GetByName__Unmanaged_Injected\0",
         ) {
@@ -268,53 +281,69 @@ pub unsafe fn ensure_recorders_on_main_thread(module_base: usize) {
             return;
         };
 
-        let cat_internal = find_category_id(module_base, "Internal", CAT_FALLBACK_INTERNAL);
-        let cat_render = find_category_id(module_base, "Render", CAT_FALLBACK_RENDER);
-        let cat_memory = find_category_id(module_base, "Memory", CAT_FALLBACK_MEMORY);
+            let cat_internal = find_category_id(module_base, "Internal", CAT_FALLBACK_INTERNAL);
+            let cat_render = find_category_id(module_base, "Render", CAT_FALLBACK_RENDER);
+            let cat_memory = find_category_id(module_base, "Memory", CAT_FALLBACK_MEMORY);
 
-        let handles = RecorderHandles {
-            module_base,
-            main_thread: start_single_recorder(module_base, lookup, cat_internal, "Main Thread"),
-            draw_calls: start_single_recorder(module_base, lookup, cat_render, "Draw Calls Count"),
-            setpass_calls: start_single_recorder(
+            let handles = RecorderHandles {
                 module_base,
-                lookup,
-                cat_render,
-                "SetPass Calls Count",
-            ),
-            triangles: start_single_recorder(module_base, lookup, cat_render, "Triangles Count"),
-            batches: start_single_recorder(module_base, lookup, cat_render, "Batches Count"),
-            shadow_casters: start_single_recorder(
-                module_base,
-                lookup,
-                cat_render,
-                "Shadow Casters Count",
-            ),
-            visible_skinned_meshes: start_single_recorder(
-                module_base,
-                lookup,
-                cat_render,
-                "Visible Skinned Meshes Count",
-            ),
-            gc_used_memory: start_single_recorder(
-                module_base,
-                lookup,
-                cat_memory,
-                "GC Used Memory",
-            ),
-            prev_gc_used_bytes: None,
-        };
+                main_thread: start_single_recorder(
+                    module_base,
+                    lookup,
+                    cat_internal,
+                    "Main Thread",
+                ),
+                draw_calls: start_single_recorder(
+                    module_base,
+                    lookup,
+                    cat_render,
+                    "Draw Calls Count",
+                ),
+                setpass_calls: start_single_recorder(
+                    module_base,
+                    lookup,
+                    cat_render,
+                    "SetPass Calls Count",
+                ),
+                triangles: start_single_recorder(
+                    module_base,
+                    lookup,
+                    cat_render,
+                    "Triangles Count",
+                ),
+                batches: start_single_recorder(module_base, lookup, cat_render, "Batches Count"),
+                shadow_casters: start_single_recorder(
+                    module_base,
+                    lookup,
+                    cat_render,
+                    "Shadow Casters Count",
+                ),
+                visible_skinned_meshes: start_single_recorder(
+                    module_base,
+                    lookup,
+                    cat_render,
+                    "Visible Skinned Meshes Count",
+                ),
+                gc_used_memory: start_single_recorder(
+                    module_base,
+                    lookup,
+                    cat_memory,
+                    "GC Used Memory",
+                ),
+                prev_gc_used_bytes: None,
+            };
 
-        let active = handles.active_count();
-        log::log_info(
-            "profiler-recorders",
-            format!(
-                "initialized {active}/{RECORDERS_TOTAL} Release Unity ProfilerRecorder counters"
-            ),
-        );
-        let mut store = recorders_store().lock().unwrap_or_else(|e| e.into_inner());
-        *store = Some(handles);
-    });
+            let active = handles.active_count();
+            log::log_info(
+                "profiler-recorders",
+                format!(
+                    "initialized {active}/{RECORDERS_TOTAL} Release Unity ProfilerRecorder counters"
+                ),
+            );
+            let mut store = recorders_store().lock().unwrap_or_else(|e| e.into_inner());
+            *store = Some(handles);
+        });
+    }
 }
 
 /// Sample all active Release `ProfilerRecorder` handles + `System.GC::CollectionCount(0)` on the Unity main thread.
@@ -322,60 +351,63 @@ pub unsafe fn ensure_recorders_on_main_thread(module_base: usize) {
 /// # Safety
 /// Must only be called on the Unity main thread after `il2cpp_init`.
 pub unsafe fn sample_recorders_on_main_thread(module_base: usize) -> EngineTelemetry {
-    guard_ffi(
-        "profiler_recorders_sample",
-        EngineTelemetry::default(),
-        || {
-            let (gc_gen0_delta, gc_gen0_total, gc_gen0_spikes) =
-                sample_gc_gen0_on_main_thread(module_base);
+    unsafe {
+        guard_ffi(
+            "profiler_recorders_sample",
+            EngineTelemetry::default(),
+            || {
+                let (gc_gen0_delta, gc_gen0_total, gc_gen0_spikes) =
+                    sample_gc_gen0_on_main_thread(module_base);
 
-            let mut store = recorders_store().lock().unwrap_or_else(|e| e.into_inner());
-            let Some(handles) = store.as_mut() else {
-                return EngineTelemetry {
+                let mut store = recorders_store().lock().unwrap_or_else(|e| e.into_inner());
+                let Some(handles) = store.as_mut() else {
+                    return EngineTelemetry {
+                        gc_gen0_delta,
+                        gc_gen0_total,
+                        gc_gen0_spikes,
+                        recorders_active: 0,
+                        recorders_total: RECORDERS_TOTAL,
+                        ..EngineTelemetry::default()
+                    };
+                };
+                let base = handles.module_base;
+                let main_ns = read_recorder(base, &mut handles.main_thread);
+                let draw_calls = read_recorder(base, &mut handles.draw_calls);
+                let setpass_calls = read_recorder(base, &mut handles.setpass_calls);
+                let triangles = read_recorder(base, &mut handles.triangles);
+                let batches = read_recorder(base, &mut handles.batches);
+                let shadow_casters = read_recorder(base, &mut handles.shadow_casters);
+                let visible_skinned_meshes =
+                    read_recorder(base, &mut handles.visible_skinned_meshes);
+                let gc_used = read_recorder(base, &mut handles.gc_used_memory).max(0);
+
+                let gc_used_delta_kb = match handles.prev_gc_used_bytes {
+                    Some(prev) => ((gc_used - prev) as f64) / 1024.0,
+                    None => 0.0,
+                };
+                handles.prev_gc_used_bytes = Some(gc_used);
+
+                EngineTelemetry {
+                    main_thread_ms: (main_ns.max(0) as f64) * 1e-6,
+                    gpu_dx11_ms: 0.0,
+                    present_frame_ms: 0.0,
+                    draw_calls: draw_calls.max(0),
+                    setpass_calls: setpass_calls.max(0),
+                    triangles: triangles.max(0),
+                    batches: batches.max(0),
+                    shadow_casters: shadow_casters.max(0),
+                    visible_skinned_meshes: visible_skinned_meshes.max(0),
+                    gc_used_memory_bytes: gc_used,
+                    gc_used_delta_kb,
                     gc_gen0_delta,
                     gc_gen0_total,
                     gc_gen0_spikes,
-                    recorders_active: 0,
+                    recorders_active: handles.active_count(),
                     recorders_total: RECORDERS_TOTAL,
-                    ..EngineTelemetry::default()
-                };
-            };
-            let base = handles.module_base;
-            let main_ns = read_recorder(base, &mut handles.main_thread);
-            let draw_calls = read_recorder(base, &mut handles.draw_calls);
-            let setpass_calls = read_recorder(base, &mut handles.setpass_calls);
-            let triangles = read_recorder(base, &mut handles.triangles);
-            let batches = read_recorder(base, &mut handles.batches);
-            let shadow_casters = read_recorder(base, &mut handles.shadow_casters);
-            let visible_skinned_meshes = read_recorder(base, &mut handles.visible_skinned_meshes);
-            let gc_used = read_recorder(base, &mut handles.gc_used_memory).max(0);
-
-            let gc_used_delta_kb = match handles.prev_gc_used_bytes {
-                Some(prev) => ((gc_used - prev) as f64) / 1024.0,
-                None => 0.0,
-            };
-            handles.prev_gc_used_bytes = Some(gc_used);
-
-            EngineTelemetry {
-                main_thread_ms: (main_ns.max(0) as f64) * 1e-6,
-                gpu_dx11_ms: 0.0,
-                present_frame_ms: 0.0,
-                draw_calls: draw_calls.max(0),
-                setpass_calls: setpass_calls.max(0),
-                triangles: triangles.max(0),
-                batches: batches.max(0),
-                shadow_casters: shadow_casters.max(0),
-                visible_skinned_meshes: visible_skinned_meshes.max(0),
-                gc_used_memory_bytes: gc_used,
-                gc_used_delta_kb,
-                gc_gen0_delta,
-                gc_gen0_total,
-                gc_gen0_spikes,
-                recorders_active: handles.active_count(),
-                recorders_total: RECORDERS_TOTAL,
-            }
-        },
-    )
+                }
+            },
+        )
+    }
 }
 
 /// Release all open `ProfilerRecorder` handles.
@@ -383,18 +415,20 @@ pub unsafe fn sample_recorders_on_main_thread(module_base: usize) -> EngineTelem
 /// # Safety
 /// Must only be called while `GameAssembly.dll` is loaded and Unity runtime is alive.
 pub unsafe fn dispose_recorders() {
-    guard_ffi("profiler_recorders_dispose", (), || {
-        let mut store = recorders_store().lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(mut handles) = store.take() {
-            let base = handles.module_base;
-            release_recorder(base, &mut handles.main_thread);
-            release_recorder(base, &mut handles.draw_calls);
-            release_recorder(base, &mut handles.setpass_calls);
-            release_recorder(base, &mut handles.triangles);
-            release_recorder(base, &mut handles.batches);
-            release_recorder(base, &mut handles.shadow_casters);
-            release_recorder(base, &mut handles.visible_skinned_meshes);
-            release_recorder(base, &mut handles.gc_used_memory);
-        }
-    });
+    unsafe {
+        guard_ffi("profiler_recorders_dispose", (), || {
+            let mut store = recorders_store().lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(mut handles) = store.take() {
+                let base = handles.module_base;
+                release_recorder(base, &mut handles.main_thread);
+                release_recorder(base, &mut handles.draw_calls);
+                release_recorder(base, &mut handles.setpass_calls);
+                release_recorder(base, &mut handles.triangles);
+                release_recorder(base, &mut handles.batches);
+                release_recorder(base, &mut handles.shadow_casters);
+                release_recorder(base, &mut handles.visible_skinned_meshes);
+                release_recorder(base, &mut handles.gc_used_memory);
+            }
+        });
+    }
 }

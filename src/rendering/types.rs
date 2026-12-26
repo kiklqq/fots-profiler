@@ -389,12 +389,12 @@ impl SceneAutoApplyTracker {
             return false;
         }
 
-        if let Some(due) = self.pending_due_sec {
-            if now_sec >= due {
-                self.pending_due_sec = None;
-                self.applied_signature = Some(sig);
-                return true;
-            }
+        if let Some(due) = self.pending_due_sec
+            && now_sec >= due
+        {
+            self.pending_due_sec = None;
+            self.applied_signature = Some(sig);
+            return true;
         }
         false
     }

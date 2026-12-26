@@ -19,7 +19,7 @@ use fots_modloader_sdk::safety::guard_ffi;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 
 /// Unified hook handle supporting either local `fots_modloader_sdk::hooks::HookGuard` (rlib / tests)
-/// or `fots-modloader`'s central `fots_modloader_abi::HookApi` (standalone `Mods/profiler.dll` plugin).
+/// or `fots-loader`'s central `fots_modloader_abi::HookApi` (standalone `Mods/profiler.dll` plugin).
 pub(crate) enum ActiveHook {
     #[allow(dead_code)]
     Local(HookGuard),
@@ -31,7 +31,7 @@ pub(crate) enum ActiveHook {
 
 impl ActiveHook {
     /// Install and enable a `GameAssembly.dll` RVA hook via host `HookApi` (when present)
-    /// or local `HookGuard` (when running outside `fots-modloader`).
+    /// or local `HookGuard` (when running outside `fots-loader`).
     ///
     /// # Safety
     /// `detour` must match the target method's exact C/IL2CPP calling convention and signature.
@@ -42,48 +42,50 @@ impl ActiveHook {
         orig_slot: &AtomicUsize,
         host_hooks: Option<HookApi>,
     ) -> Result<Self, String> {
-        if !entry.hook_safe {
-            return Err(format!("refusing unsafe hook target {}", entry.name));
-        }
-        if let Some(api) = host_hooks {
-            let mut orig: *mut c_void = core::ptr::null_mut();
-            let handle = (api.create_rva)(
-                entry.method.rva,
-                u8::from(entry.method.icf_shared),
-                detour,
-                &mut orig,
-            );
-            if handle == 0 {
-                return Err(format!("host HookApi::create_rva {} failed", entry.name));
+        unsafe {
+            if !entry.hook_safe {
+                return Err(format!("refusing unsafe hook target {}", entry.name));
             }
-            orig_slot.store(orig as usize, Ordering::Release);
-            if (api.enable)(handle) == 0 {
-                let _ = (api.remove)(handle);
-                orig_slot.store(0, Ordering::Release);
-                return Err(format!("host HookApi::enable {} failed", entry.name));
+            if let Some(api) = host_hooks {
+                let mut orig: *mut c_void = core::ptr::null_mut();
+                let handle = (api.create_rva)(
+                    entry.method.rva,
+                    u8::from(entry.method.icf_shared),
+                    detour,
+                    &mut orig,
+                );
+                if handle == 0 {
+                    return Err(format!("host HookApi::create_rva {} failed", entry.name));
+                }
+                orig_slot.store(orig as usize, Ordering::Release);
+                if (api.enable)(handle) == 0 {
+                    let _ = (api.remove)(handle);
+                    orig_slot.store(0, Ordering::Release);
+                    return Err(format!("host HookApi::enable {} failed", entry.name));
+                }
+                Ok(Self::Host { api, handle })
+            } else {
+                let mut guard = HookGuard::create_rva_at_base(module_base, entry.method, detour)
+                    .map_err(|e| format!("create hook {} failed: {e}", entry.name))?;
+                orig_slot.store(guard.original_ptr() as usize, Ordering::Release);
+                guard
+                    .enable()
+                    .map_err(|e| format!("enable hook {} failed: {e}", entry.name))?;
+                Ok(Self::Local(guard))
             }
-            Ok(Self::Host { api, handle })
-        } else {
-            let mut guard = HookGuard::create_rva_at_base(module_base, entry.method, detour)
-                .map_err(|e| format!("create hook {} failed: {e}", entry.name))?;
-            orig_slot.store(guard.original_ptr() as usize, Ordering::Release);
-            guard
-                .enable()
-                .map_err(|e| format!("enable hook {} failed: {e}", entry.name))?;
-            Ok(Self::Local(guard))
         }
     }
 }
 
 impl Drop for ActiveHook {
     fn drop(&mut self) {
-        if let Self::Host { api, handle } = self {
-            if *handle != 0 {
-                unsafe {
-                    let _ = (api.remove)(*handle);
-                }
-                *handle = 0;
+        if let Self::Host { api, handle } = self
+            && *handle != 0
+        {
+            unsafe {
+                let _ = (api.remove)(*handle);
             }
+            *handle = 0;
         }
     }
 }
@@ -95,7 +97,7 @@ static LAST_TICK_QPC: AtomicI64 = AtomicI64::new(0);
 /// Initialize optimization and probe hooks once `GameAssembly.dll` is loaded and SHA256-verified.
 ///
 /// Uses `Il2CppApi::get()` when available, or accepts an explicit `module_base` via
-/// [`init_on_game_assembly_base`]. Safe to invoke once from `fots-modloader-sdk` lifecycle callbacks.
+/// [`init_on_game_assembly_base`]. Safe to invoke once from `fots-sdk` lifecycle callbacks.
 pub fn init_on_game_assembly() -> Result<(), String> {
     let base = Il2CppApi::get().map(|a| a.module_base).ok_or_else(|| {
         "Il2CppApi::get() returned None; call after Il2CppApi::init_global".to_string()
@@ -109,7 +111,7 @@ pub fn init_on_game_assembly_base(module_base: usize) -> Result<(), String> {
     init_internal(module_base, None).map(|_| ())
 }
 
-/// Initialize optimization and probe hooks through `fots-modloader`'s central [`HookApi`].
+/// Initialize optimization and probe hooks through `fots-loader`'s central [`HookApi`].
 pub(crate) fn init_with_host_hooks(
     module_base: usize,
     host_hooks: HookApi,
@@ -163,7 +165,7 @@ fn init_internal(
     Ok((opt_count, probe_count))
 }
 
-/// Per-frame Unity main-thread tick callback (wire directly into `fots-modloader-sdk`'s `on_update`
+/// Per-frame Unity main-thread tick callback (wire directly into `fots-sdk`'s `on_update`
 /// callback for `Proto.GameManager::Update` to avoid double-hooking `0x848930`).
 ///
 /// Applies main-thread-only Unity settings (`backgroundLoadingPriority`, Smart Shadows,

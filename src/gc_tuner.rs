@@ -8,8 +8,8 @@ use crate::optimizations;
 use fots_modloader_il2cpp::Il2CppApi;
 use fots_modloader_sdk::log;
 use std::ffi::CStr;
-use std::sync::atomic::{AtomicI32, AtomicI64, AtomicU64, Ordering};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicI32, AtomicI64, AtomicU64, Ordering};
 use windows_sys::Win32::Foundation::HMODULE;
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
 
@@ -131,19 +131,23 @@ static LAST_SLICE_USED_BYTES: AtomicI64 = AtomicI64::new(0);
 static MANUAL_GC_SLICES_RUN: AtomicU64 = AtomicU64::new(0);
 
 unsafe fn resolve_export<T: Copy>(module: HMODULE, name: &CStr) -> Option<T> {
-    let proc = GetProcAddress(module, name.as_ptr().cast())?;
-    Some(core::mem::transmute_copy(&proc))
+    unsafe {
+        let proc = GetProcAddress(module, name.as_ptr().cast())?;
+        Some(core::mem::transmute_copy(&proc))
+    }
 }
 
 unsafe fn resolve_exports_from_module(module: HMODULE) -> GcExports {
-    GcExports {
-        is_incremental: resolve_export(module, c"il2cpp_gc_is_incremental"),
-        get_max_time_slice_ns: resolve_export(module, c"il2cpp_gc_get_max_time_slice_ns"),
-        set_max_time_slice_ns: resolve_export(module, c"il2cpp_gc_set_max_time_slice_ns"),
-        set_mode: resolve_export(module, c"il2cpp_gc_set_mode"),
-        collect_a_little: resolve_export(module, c"il2cpp_gc_collect_a_little"),
-        get_used_size: resolve_export(module, c"il2cpp_gc_get_used_size"),
-        get_heap_size: resolve_export(module, c"il2cpp_gc_get_heap_size"),
+    unsafe {
+        GcExports {
+            is_incremental: resolve_export(module, c"il2cpp_gc_is_incremental"),
+            get_max_time_slice_ns: resolve_export(module, c"il2cpp_gc_get_max_time_slice_ns"),
+            set_max_time_slice_ns: resolve_export(module, c"il2cpp_gc_set_max_time_slice_ns"),
+            set_mode: resolve_export(module, c"il2cpp_gc_set_mode"),
+            collect_a_little: resolve_export(module, c"il2cpp_gc_collect_a_little"),
+            get_used_size: resolve_export(module, c"il2cpp_gc_get_used_size"),
+            get_heap_size: resolve_export(module, c"il2cpp_gc_get_heap_size"),
+        }
     }
 }
 
@@ -243,18 +247,18 @@ pub fn set_gc_time_slice_ms(ms: f32) {
         );
     }
     let ns = ms_to_clamped_time_slice_ns(ms);
-    if let Some(exp) = exports() {
-        if let Some(set_fn) = exp.set_max_time_slice_ns {
-            unsafe { set_fn(ns) };
-            APPLIED_GC_SLICE_NS.store(ns, Ordering::Relaxed);
-            log::log_info(
-                "profiler-gc",
-                format!(
-                    "Boehm GC max time slice set to {:.2} ms ({ns} ns)",
-                    (ns as f64) * 1e-6
-                ),
-            );
-        }
+    if let Some(exp) = exports()
+        && let Some(set_fn) = exp.set_max_time_slice_ns
+    {
+        unsafe { set_fn(ns) };
+        APPLIED_GC_SLICE_NS.store(ns, Ordering::Relaxed);
+        log::log_info(
+            "profiler-gc",
+            format!(
+                "Boehm GC max time slice set to {:.2} ms ({ns} ns)",
+                (ns as f64) * 1e-6
+            ),
+        );
     }
 }
 
@@ -263,19 +267,19 @@ pub fn set_gc_time_slice_ms(ms: f32) {
 /// Must be called on the Unity main thread.
 pub fn set_gc_mode(mode: GcMode) {
     CURRENT_GC_MODE.store(mode.as_il2cpp_mode(), Ordering::Relaxed);
-    if let Some(exp) = exports() {
-        if let Some(set_fn) = exp.set_mode {
-            unsafe { set_fn(mode.as_il2cpp_mode()) };
-            APPLIED_GC_MODE.store(mode.as_il2cpp_mode(), Ordering::Relaxed);
-            if mode == GcMode::Manual {
-                let used = exp.get_used_size.map(|f| unsafe { f() }).unwrap_or(0);
-                LAST_SLICE_USED_BYTES.store(used.max(0), Ordering::Relaxed);
-            }
-            log::log_info(
-                "profiler-gc",
-                format!("Boehm GC mode set to {}", mode.label()),
-            );
+    if let Some(exp) = exports()
+        && let Some(set_fn) = exp.set_mode
+    {
+        unsafe { set_fn(mode.as_il2cpp_mode()) };
+        APPLIED_GC_MODE.store(mode.as_il2cpp_mode(), Ordering::Relaxed);
+        if mode == GcMode::Manual {
+            let used = exp.get_used_size.map(|f| unsafe { f() }).unwrap_or(0);
+            LAST_SLICE_USED_BYTES.store(used.max(0), Ordering::Relaxed);
         }
+        log::log_info(
+            "profiler-gc",
+            format!("Boehm GC mode set to {}", mode.label()),
+        );
     }
 }
 

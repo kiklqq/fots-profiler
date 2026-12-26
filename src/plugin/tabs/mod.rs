@@ -7,8 +7,8 @@ use super::host_ui::HostUi;
 use super::sync_host_frame_timings;
 use crate::optimizations::{self, OptConfig};
 use crate::stats::{
-    self, baseline_snapshot, default_snapshot_path, reset_rolling_stats, save_snapshot_to_path,
-    set_baseline_from_current, ProbeId, ProbeRow, UiSnapshot,
+    self, ProbeId, ProbeRow, UiSnapshot, baseline_snapshot, default_snapshot_path,
+    reset_rolling_stats, save_snapshot_to_path, set_baseline_from_current,
 };
 use core::ffi::c_void;
 use fots_modloader_abi::UiApi;
@@ -40,11 +40,7 @@ fn sort_probe_rows(rows: &mut [ProbeRow], col: HotspotSortCol, desc: bool) {
             HotspotSortCol::MaxMs => a.max_ms.total_cmp(&b.max_ms),
             HotspotSortCol::PctFrame => a.pct_frame.total_cmp(&b.pct_frame),
         };
-        if desc {
-            ord.reverse()
-        } else {
-            ord
-        }
+        if desc { ord.reverse() } else { ord }
     });
 }
 
@@ -110,45 +106,47 @@ pub(super) unsafe extern "C" fn tab_draw_profiler(
     api_ptr: *const UiApi,
     _user_data: *mut c_void,
 ) {
-    guard_ffi("profiler_tab_root", (), || {
-        if ui_ptr.is_null() || api_ptr.is_null() {
-            return;
-        }
-        let api = &*api_ptr;
-        let (live_gpu_ms, live_present_ms) = sync_host_frame_timings(api);
-        let ui = HostUi { ui: ui_ptr, api };
-        let cfg: &OptConfig = optimizations::config();
+    unsafe {
+        guard_ffi("profiler_tab_root", (), || {
+            if ui_ptr.is_null() || api_ptr.is_null() {
+                return;
+            }
+            let api = &*api_ptr;
+            let (live_gpu_ms, live_present_ms) = sync_host_frame_timings(api);
+            let ui = HostUi { ui: ui_ptr, api };
+            let cfg: &OptConfig = optimizations::config();
 
-        let mut st = ui_state().lock().unwrap_or_else(|e| e.into_inner());
-        let snap = st.refresh_snapshot();
+            let mut st = ui_state().lock().unwrap_or_else(|e| e.into_inner());
+            let snap = st.refresh_snapshot();
 
-        let mut active = st.active_sub_tab;
-        ui.horizontal(|ui| {
-            for (tab, label) in [
-                (ProfilerSubTab::Overview, "Overview"),
-                (ProfilerSubTab::Optimizer, "Optimizer"),
-                (ProfilerSubTab::Hotspots, "Hotspots"),
-            ] {
-                if ui.selectable_tab(label, active == tab) {
-                    active = tab;
+            let mut active = st.active_sub_tab;
+            ui.horizontal(|ui| {
+                for (tab, label) in [
+                    (ProfilerSubTab::Overview, "Overview"),
+                    (ProfilerSubTab::Optimizer, "Optimizer"),
+                    (ProfilerSubTab::Hotspots, "Hotspots"),
+                ] {
+                    if ui.selectable_tab(label, active == tab) {
+                        active = tab;
+                    }
+                }
+            });
+            st.active_sub_tab = active;
+            ui.separator();
+
+            match active {
+                ProfilerSubTab::Overview => {
+                    draw_subtab_overview(&ui, &mut st, &snap, live_gpu_ms, live_present_ms);
+                }
+                ProfilerSubTab::Optimizer => {
+                    draw_subtab_optimizer(&ui, &snap, cfg);
+                }
+                ProfilerSubTab::Hotspots => {
+                    draw_subtab_hotspots(&ui, &mut st, &snap, cfg);
                 }
             }
         });
-        st.active_sub_tab = active;
-        ui.separator();
-
-        match active {
-            ProfilerSubTab::Overview => {
-                draw_subtab_overview(&ui, &mut st, &snap, live_gpu_ms, live_present_ms);
-            }
-            ProfilerSubTab::Optimizer => {
-                draw_subtab_optimizer(&ui, &snap, cfg);
-            }
-            ProfilerSubTab::Hotspots => {
-                draw_subtab_hotspots(&ui, &mut st, &snap, cfg);
-            }
-        }
-    });
+    }
 }
 
 fn draw_subtab_overview(
@@ -357,11 +355,7 @@ fn sort_button(
 ) {
     let selected = *sort_col == target;
     let suffix = if selected {
-        if *sort_desc {
-            " v"
-        } else {
-            " ^"
-        }
+        if *sort_desc { " v" } else { " ^" }
     } else {
         ""
     };

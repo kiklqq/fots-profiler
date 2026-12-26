@@ -102,9 +102,10 @@ fn all_three_presets_match_spec_and_enforce_hard_invariants() {
     assert!(!p.frame_settings.get(FrameSettingKind::MotionBlur));
     assert!(!p.frame_settings.get(FrameSettingKind::DepthOfField));
     assert!(!p.frame_settings.get(FrameSettingKind::Distortion));
-    assert!(!p
-        .frame_settings
-        .get(FrameSettingKind::DepthPrepassWithDeferredRendering));
+    assert!(
+        !p.frame_settings
+            .get(FrameSettingKind::DepthPrepassWithDeferredRendering)
+    );
     assert!(p.frame_settings.get(FrameSettingKind::LowResTransparent));
 
     // Verify apply_preset + restore_vanilla round-trip on an isolated OptConfig.
@@ -178,9 +179,11 @@ fn detect_operables_detour_clears_redundant_flag_and_counts_suppressions() {
         this: *mut Il2CppObject,
         _method: *const MethodInfo,
     ) {
-        // Simulate vanilla bug: leaves operable/collider unchanged but sets +0xB08 = 1.
-        let p = (this as *mut u8).add(rvas::CHARACTER_OPERABLE_HAS_CHANGED_OFFSET);
-        *p = 1;
+        unsafe {
+            // Simulate vanilla bug: leaves operable/collider unchanged but sets +0xB08 = 1.
+            let p = (this as *mut u8).add(rvas::CHARACTER_OPERABLE_HAS_CHANGED_OFFSET);
+            *p = 1;
+        }
     }
 
     detect_operables::reset_tracker();

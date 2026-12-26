@@ -16,8 +16,9 @@ Live performance profiler, telemetry overlay, and runtime optimizer plugin (`pro
 
 ## Features & How It Works
 
+- **NVIDIA DLSS Unlock (HDRP):** Unlocks native HDRP **NVIDIA DLSS** at runtime on RTX GPUs (using the game's bundled `nvngx_dlss.dll` / `NVUnityPlugin.dll`) by configuring `HDRenderPipelineAsset` dynamic resolution and `HDAdditionalCameraData`, with live **`Off` / `Quality` / `Balanced` / `Performance`** switching, `DLSSDetected` / `cameraCanRenderDLSS` telemetry, and automatic activation in the 1-click optimization presets (`Quality` & `Balanced` → DLSS Quality, `Performance` → DLSS Performance).
 - **Frame-pacing & engine telemetry:** Samples 256-frame rolling FPS / 1% lows / p50 / p95 / max frame times, Release `Unity.Profiling.ProfilerRecorder` counters, `GC.CollectionCount(0)` spike tracking, and 11 QPC method probes over verified non-ICF `GameAssembly.dll` RVAs (leaving `Character::LateUpdate` unhooked for zero conflict with `fots-multiplayer`).
-- **Live runtime optimizations & FPS fix:** Toggleable HDRP Smart Shadows & light inspector, SECTR culling helpers, Auto Offscreen Skinning, DLSS / resolution scale controls, `DetectOperables` throttling, incremental GC tuning, background asset prefetch presets inside the `F9` overlay **Profiler** tab, and an automatic fix for the vanilla Main-Menu 30 FPS cap persisting after reloading a level.
+- **Live runtime optimizations & FPS fix:** 1-click `Quality` / `Balanced` / `Performance` presets, HDRP Smart Shadows & light inspector, SECTR culling helpers, Auto Offscreen Skinning, 11 toggleable HDRP `FrameSettings` effects, `DetectOperables` throttling, incremental GC tuning, background asset prefetch inside the `F9` overlay **Profiler** tab, and an automatic fix for the vanilla Main-Menu 30 FPS cap persisting after reloading a level.
 - **Markdown benchmark snapshots:** Saves formatted before/after delta reports directly to `Mods/data/profiler/perf-snapshot.md` for reproducible performance comparisons.
 
 ## Building from Source

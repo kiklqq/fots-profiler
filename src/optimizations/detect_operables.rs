@@ -49,10 +49,11 @@ impl OperableDebounceTracker {
             return false;
         }
 
-        if let Some(&last_ms) = self.last_allowed_ms.get(&char_id) {
-            if now_ms >= last_ms && (now_ms - last_ms) < DETECT_OPERABLES_DEBOUNCE_MS {
-                return true;
-            }
+        if let Some(&last_ms) = self.last_allowed_ms.get(&char_id)
+            && now_ms >= last_ms
+            && (now_ms - last_ms) < DETECT_OPERABLES_DEBOUNCE_MS
+        {
+            return true;
         }
 
         self.record_allowed(char_id, now_ms);
@@ -105,37 +106,39 @@ pub(super) unsafe extern "C-unwind" fn detour_detect_operables(
     this: *mut Il2CppObject,
     method: *const MethodInfo,
 ) {
-    let orig_addr = ORIG_DETECT_OPERABLES.load(Ordering::Acquire);
-    if orig_addr == 0 {
-        return;
-    }
-    let orig: FnDetectOperables = core::mem::transmute(orig_addr);
+    unsafe {
+        let orig_addr = ORIG_DETECT_OPERABLES.load(Ordering::Acquire);
+        if orig_addr == 0 {
+            return;
+        }
+        let orig: FnDetectOperables = core::mem::transmute(orig_addr);
 
-    if this.is_null() || !config().fix_detect_operables.load(Ordering::Relaxed) {
+        if this.is_null() || !config().fix_detect_operables.load(Ordering::Relaxed) {
+            orig(this, method);
+            return;
+        }
+
+        let prev_op: usize = read_field(this, rvas::CHARACTER_OPERABLE_OF_INTEREST_OFFSET);
+        let prev_col: usize = read_field(this, rvas::CHARACTER_CLOSEST_COLLIDER_OFFSET);
+
         orig(this, method);
-        return;
-    }
 
-    let prev_op: usize = read_field(this, rvas::CHARACTER_OPERABLE_OF_INTEREST_OFFSET);
-    let prev_col: usize = read_field(this, rvas::CHARACTER_CLOSEST_COLLIDER_OFFSET);
+        let cur_op: usize = read_field(this, rvas::CHARACTER_OPERABLE_OF_INTEREST_OFFSET);
+        let cur_col: usize = read_field(this, rvas::CHARACTER_CLOSEST_COLLIDER_OFFSET);
+        let has_changed: u8 = read_field(this, rvas::CHARACTER_OPERABLE_HAS_CHANGED_OFFSET);
 
-    orig(this, method);
-
-    let cur_op: usize = read_field(this, rvas::CHARACTER_OPERABLE_OF_INTEREST_OFFSET);
-    let cur_col: usize = read_field(this, rvas::CHARACTER_CLOSEST_COLLIDER_OFFSET);
-    let has_changed: u8 = read_field(this, rvas::CHARACTER_OPERABLE_HAS_CHANGED_OFFSET);
-
-    if cur_op != prev_op || cur_col != prev_col || has_changed != 0 {
-        let now_ms = qpc_delta_to_ms(qpc_now());
-        let suppress = {
-            let mut guard = tracker().lock().unwrap_or_else(|e| e.into_inner());
-            guard.should_suppress(this as usize, prev_op, prev_col, cur_op, cur_col, now_ms)
-        };
-        if suppress && has_changed != 0 {
-            write_value_field(this, rvas::CHARACTER_OPERABLE_HAS_CHANGED_OFFSET, 0u8);
-            log_counters()
-                .detect_operables_suppressed
-                .fetch_add(1, Ordering::Relaxed);
+        if cur_op != prev_op || cur_col != prev_col || has_changed != 0 {
+            let now_ms = qpc_delta_to_ms(qpc_now());
+            let suppress = {
+                let mut guard = tracker().lock().unwrap_or_else(|e| e.into_inner());
+                guard.should_suppress(this as usize, prev_op, prev_col, cur_op, cur_col, now_ms)
+            };
+            if suppress && has_changed != 0 {
+                write_value_field(this, rvas::CHARACTER_OPERABLE_HAS_CHANGED_OFFSET, 0u8);
+                log_counters()
+                    .detect_operables_suppressed
+                    .fetch_add(1, Ordering::Relaxed);
+            }
         }
     }
 }

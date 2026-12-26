@@ -1,8 +1,8 @@
-use super::tabs::{tab_draw_profiler, ui_state, PluginUiState};
+use super::tabs::{PluginUiState, tab_draw_profiler, ui_state};
 use super::*;
+use crate::ActiveHook;
 use crate::rvas;
 use crate::stats::ProbeId;
-use crate::ActiveHook;
 use core::ffi::CStr;
 use fots_modloader_abi::{HookApi, UiChildFn};
 use std::sync::atomic::AtomicU64;
@@ -43,13 +43,15 @@ fn active_hook_host_lifecycle_creates_enables_and_removes_on_drop() {
         _detour: *mut c_void,
         out_orig: *mut *mut c_void,
     ) -> u64 {
-        if icf_shared != 0 || rva == 0 {
-            return 0;
+        unsafe {
+            if icf_shared != 0 || rva == 0 {
+                return 0;
+            }
+            if !out_orig.is_null() {
+                *out_orig = (0x1000_0000usize + rva) as *mut c_void;
+            }
+            CREATED.fetch_add(1, Ordering::Relaxed) + 1
         }
-        if !out_orig.is_null() {
-            *out_orig = (0x1000_0000usize + rva) as *mut c_void;
-        }
-        CREATED.fetch_add(1, Ordering::Relaxed) + 1
     }
     unsafe extern "C" fn mock_enable(handle: u64) -> i32 {
         if handle != 0 {
@@ -119,18 +121,24 @@ fn single_profiler_tab_renders_all_three_subtabs_without_removed_junk() {
     }
 
     unsafe fn cstr_to_string(ptr: *const c_char) -> String {
-        if ptr.is_null() {
-            String::new()
-        } else {
-            CStr::from_ptr(ptr).to_string_lossy().into_owned()
+        unsafe {
+            if ptr.is_null() {
+                String::new()
+            } else {
+                CStr::from_ptr(ptr).to_string_lossy().into_owned()
+            }
         }
     }
 
     unsafe extern "C" fn m_heading(ui: *mut c_void, text: *const c_char) {
-        (*(ui as *mut MockUiState)).texts.push(cstr_to_string(text));
+        unsafe {
+            (*(ui as *mut MockUiState)).texts.push(cstr_to_string(text));
+        }
     }
     unsafe extern "C" fn m_label(ui: *mut c_void, text: *const c_char) {
-        (*(ui as *mut MockUiState)).texts.push(cstr_to_string(text));
+        unsafe {
+            (*(ui as *mut MockUiState)).texts.push(cstr_to_string(text));
+        }
     }
     unsafe extern "C" fn m_colored_label(
         ui: *mut c_void,
@@ -139,26 +147,32 @@ fn single_profiler_tab_renders_all_three_subtabs_without_removed_junk() {
         _b: u8,
         text: *const c_char,
     ) {
-        (*(ui as *mut MockUiState)).texts.push(cstr_to_string(text));
+        unsafe {
+            (*(ui as *mut MockUiState)).texts.push(cstr_to_string(text));
+        }
     }
     unsafe extern "C" fn m_separator(_ui: *mut c_void) {}
     unsafe extern "C" fn m_button(ui: *mut c_void, text: *const c_char) -> u8 {
-        let st = &mut *(ui as *mut MockUiState);
-        let s = cstr_to_string(text);
-        let clicked = st.click_button.as_deref() == Some(s.as_str());
-        st.buttons.push(s);
-        u8::from(clicked)
+        unsafe {
+            let st = &mut *(ui as *mut MockUiState);
+            let s = cstr_to_string(text);
+            let clicked = st.click_button.as_deref() == Some(s.as_str());
+            st.buttons.push(s);
+            u8::from(clicked)
+        }
     }
     unsafe extern "C" fn m_checkbox(ui: *mut c_void, text: *const c_char, val: *mut u8) -> u8 {
-        let st = &mut *(ui as *mut MockUiState);
-        let s = cstr_to_string(text);
-        let toggled = st.toggle_checkbox.as_deref() == Some(s.as_str());
-        st.checkboxes.push(s);
-        if toggled && !val.is_null() {
-            *val = u8::from(*val == 0);
-            1
-        } else {
-            0
+        unsafe {
+            let st = &mut *(ui as *mut MockUiState);
+            let s = cstr_to_string(text);
+            let toggled = st.toggle_checkbox.as_deref() == Some(s.as_str());
+            st.checkboxes.push(s);
+            if toggled && !val.is_null() {
+                *val = u8::from(*val == 0);
+                1
+            } else {
+                0
+            }
         }
     }
     unsafe extern "C" fn m_slider_f32(
@@ -168,10 +182,12 @@ fn single_profiler_tab_renders_all_three_subtabs_without_removed_junk() {
         _min: f32,
         _max: f32,
     ) -> u8 {
-        (*(ui as *mut MockUiState))
-            .sliders
-            .push(cstr_to_string(label));
-        0
+        unsafe {
+            (*(ui as *mut MockUiState))
+                .sliders
+                .push(cstr_to_string(label));
+            0
+        }
     }
     unsafe extern "C" fn m_slider_i32(
         ui: *mut c_void,
@@ -180,10 +196,12 @@ fn single_profiler_tab_renders_all_three_subtabs_without_removed_junk() {
         _min: i32,
         _max: i32,
     ) -> u8 {
-        (*(ui as *mut MockUiState))
-            .sliders
-            .push(cstr_to_string(label));
-        0
+        unsafe {
+            (*(ui as *mut MockUiState))
+                .sliders
+                .push(cstr_to_string(label));
+            0
+        }
     }
     unsafe extern "C" fn m_text_input(
         _ui: *mut c_void,
@@ -201,19 +219,25 @@ fn single_profiler_tab_renders_all_three_subtabs_without_removed_junk() {
         _max_y: f32,
         _height: f32,
     ) {
-        (*(ui as *mut MockUiState)).sparklines += 1;
+        unsafe {
+            (*(ui as *mut MockUiState)).sparklines += 1;
+        }
     }
     unsafe extern "C" fn m_progress_bar(ui: *mut c_void, _fraction: f32, text: *const c_char) {
-        let st = &mut *(ui as *mut MockUiState);
-        st.progress_bars += 1;
-        st.texts.push(cstr_to_string(text));
+        unsafe {
+            let st = &mut *(ui as *mut MockUiState);
+            st.progress_bars += 1;
+            st.texts.push(cstr_to_string(text));
+        }
     }
     unsafe extern "C" fn m_horizontal_begin(
         ui: *mut c_void,
         cb: UiChildFn,
         user_data: *mut c_void,
     ) {
-        cb(ui, &MOCK_UI_API as *const UiApi, user_data);
+        unsafe {
+            cb(ui, &MOCK_UI_API as *const UiApi, user_data);
+        }
     }
     unsafe extern "C" fn m_collapsing(
         ui: *mut c_void,
@@ -222,10 +246,12 @@ fn single_profiler_tab_renders_all_three_subtabs_without_removed_junk() {
         cb: UiChildFn,
         user_data: *mut c_void,
     ) {
-        (*(ui as *mut MockUiState))
-            .texts
-            .push(cstr_to_string(title));
-        cb(ui, &MOCK_UI_API as *const UiApi, user_data);
+        unsafe {
+            (*(ui as *mut MockUiState))
+                .texts
+                .push(cstr_to_string(title));
+            cb(ui, &MOCK_UI_API as *const UiApi, user_data);
+        }
     }
     unsafe extern "C" fn m_gpu_ms() -> f32 {
         7.25
@@ -238,11 +264,13 @@ fn single_profiler_tab_renders_all_three_subtabs_without_removed_junk() {
         text: *const c_char,
         selected: u8,
     ) -> u8 {
-        let st = &mut *(ui as *mut MockUiState);
-        let s = cstr_to_string(text);
-        let clicked = st.click_tab.as_deref() == Some(s.as_str());
-        st.selectable_tabs.push((s, selected != 0));
-        u8::from(clicked)
+        unsafe {
+            let st = &mut *(ui as *mut MockUiState);
+            let s = cstr_to_string(text);
+            let clicked = st.click_tab.as_deref() == Some(s.as_str());
+            st.selectable_tabs.push((s, selected != 0));
+            u8::from(clicked)
+        }
     }
     unsafe extern "C" fn m_combo_box(
         _ui: *mut c_void,
@@ -270,8 +298,10 @@ fn single_profiler_tab_renders_all_three_subtabs_without_removed_junk() {
         cb: fots_modloader_abi::UiColumnFn,
         ud: *mut c_void,
     ) {
-        for idx in 0..count {
-            cb(ui, &MOCK_UI_API, idx, ud);
+        unsafe {
+            for idx in 0..count {
+                cb(ui, &MOCK_UI_API, idx, ud);
+            }
         }
     }
     unsafe extern "C" fn m_card_begin(
@@ -279,7 +309,9 @@ fn single_profiler_tab_renders_all_three_subtabs_without_removed_junk() {
         cb: fots_modloader_abi::UiChildFn,
         ud: *mut c_void,
     ) {
-        cb(ui, &MOCK_UI_API, ud);
+        unsafe {
+            cb(ui, &MOCK_UI_API, ud);
+        }
     }
 
     static MOCK_UI_API: UiApi = UiApi {
@@ -322,22 +354,30 @@ fn single_profiler_tab_renders_all_three_subtabs_without_removed_junk() {
     assert!((stats::present_frame_ms() - 16.5).abs() < 1e-4);
     assert_eq!(overview.sparklines, 1);
     assert_eq!(overview.progress_bars, 3);
-    assert!(overview
-        .selectable_tabs
-        .iter()
-        .any(|(t, sel)| t == "Overview" && *sel));
-    assert!(overview
-        .selectable_tabs
-        .iter()
-        .any(|(t, sel)| t == "Optimizer" && !*sel));
-    assert!(overview
-        .selectable_tabs
-        .iter()
-        .any(|(t, sel)| t == "Hotspots" && !*sel));
-    assert!(overview
-        .buttons
-        .iter()
-        .any(|b| b == "Save Benchmark Snapshot"));
+    assert!(
+        overview
+            .selectable_tabs
+            .iter()
+            .any(|(t, sel)| t == "Overview" && *sel)
+    );
+    assert!(
+        overview
+            .selectable_tabs
+            .iter()
+            .any(|(t, sel)| t == "Optimizer" && !*sel)
+    );
+    assert!(
+        overview
+            .selectable_tabs
+            .iter()
+            .any(|(t, sel)| t == "Hotspots" && !*sel)
+    );
+    assert!(
+        overview
+            .buttons
+            .iter()
+            .any(|b| b == "Save Benchmark Snapshot")
+    );
     assert!(overview.texts.iter().any(|t| t.starts_with("GC Heap:")));
 
     let mut optimizer = MockUiState {
@@ -352,42 +392,60 @@ fn single_profiler_tab_renders_all_three_subtabs_without_removed_junk() {
         );
     }
     assert!(optimizer.buttons.iter().any(|b| b == "Restore Vanilla"));
-    assert!(optimizer
-        .buttons
-        .iter()
-        .any(|b| b == "Apply Smart Shadows Now"));
-    assert!(optimizer
-        .buttons
-        .iter()
-        .any(|b| b == "Restore Vanilla (EveryFrame)"));
-    assert!(optimizer
-        .selectable_tabs
-        .iter()
-        .any(|(t, sel)| t == "Default" && *sel));
-    assert!(optimizer
-        .selectable_tabs
-        .iter()
-        .any(|(t, sel)| t == "512" && !*sel));
-    assert!(optimizer
-        .selectable_tabs
-        .iter()
-        .any(|(t, sel)| t == "1024" && !*sel));
-    assert!(optimizer
-        .selectable_tabs
-        .iter()
-        .any(|(t, sel)| t == "Off" && *sel));
-    assert!(optimizer
-        .selectable_tabs
-        .iter()
-        .any(|(t, _)| t == "Quality"));
-    assert!(optimizer
-        .selectable_tabs
-        .iter()
-        .any(|(t, sel)| t == "Balanced" && *sel));
-    assert!(optimizer
-        .selectable_tabs
-        .iter()
-        .any(|(t, _)| t == "Performance"));
+    assert!(
+        optimizer
+            .buttons
+            .iter()
+            .any(|b| b == "Apply Smart Shadows Now")
+    );
+    assert!(
+        optimizer
+            .buttons
+            .iter()
+            .any(|b| b == "Restore Vanilla (EveryFrame)")
+    );
+    assert!(
+        optimizer
+            .selectable_tabs
+            .iter()
+            .any(|(t, sel)| t == "Default" && *sel)
+    );
+    assert!(
+        optimizer
+            .selectable_tabs
+            .iter()
+            .any(|(t, sel)| t == "512" && !*sel)
+    );
+    assert!(
+        optimizer
+            .selectable_tabs
+            .iter()
+            .any(|(t, sel)| t == "1024" && !*sel)
+    );
+    assert!(
+        optimizer
+            .selectable_tabs
+            .iter()
+            .any(|(t, sel)| t == "Off" && *sel)
+    );
+    assert!(
+        optimizer
+            .selectable_tabs
+            .iter()
+            .any(|(t, _)| t == "Quality")
+    );
+    assert!(
+        optimizer
+            .selectable_tabs
+            .iter()
+            .any(|(t, sel)| t == "Balanced" && *sel)
+    );
+    assert!(
+        optimizer
+            .selectable_tabs
+            .iter()
+            .any(|(t, _)| t == "Performance")
+    );
     assert!(optimizer.texts.iter().any(|t| t.starts_with("DLSS:")));
     assert_eq!(
         optimizer.sliders,
@@ -397,14 +455,18 @@ fn single_profiler_tab_renders_all_three_subtabs_without_removed_junk() {
             "GC Time Slice (ms)".to_string()
         ]
     );
-    assert!(optimizer
-        .selectable_tabs
-        .iter()
-        .any(|(t, sel)| t == "Auto" && *sel));
-    assert!(optimizer
-        .selectable_tabs
-        .iter()
-        .any(|(t, sel)| t == "Manual" && !*sel));
+    assert!(
+        optimizer
+            .selectable_tabs
+            .iter()
+            .any(|(t, sel)| t == "Auto" && *sel)
+    );
+    assert!(
+        optimizer
+            .selectable_tabs
+            .iter()
+            .any(|(t, sel)| t == "Manual" && !*sel)
+    );
     for expected_cb in [
         "SECTR CullShadows = 0 (skip off-sector shadow un-culling)",
         "Volumetrics",
@@ -444,18 +506,24 @@ fn single_profiler_tab_renders_all_three_subtabs_without_removed_junk() {
             core::ptr::null_mut(),
         );
     }
-    assert!(hotspots_hidden
-        .selectable_tabs
-        .iter()
-        .any(|(t, sel)| t == "Avg v" && *sel));
-    assert!(hotspots_hidden
-        .selectable_tabs
-        .iter()
-        .any(|(t, sel)| t == "Max" && !*sel));
-    assert!(hotspots_hidden
-        .texts
-        .iter()
-        .any(|t| t.contains("No active probe samples yet")));
+    assert!(
+        hotspots_hidden
+            .selectable_tabs
+            .iter()
+            .any(|(t, sel)| t == "Avg v" && *sel)
+    );
+    assert!(
+        hotspots_hidden
+            .selectable_tabs
+            .iter()
+            .any(|(t, sel)| t == "Max" && !*sel)
+    );
+    assert!(
+        hotspots_hidden
+            .texts
+            .iter()
+            .any(|t| t.contains("No active probe samples yet"))
+    );
 
     let mut hotspots_all = MockUiState {
         toggle_checkbox: Some("Show zero-call probes".to_string()),

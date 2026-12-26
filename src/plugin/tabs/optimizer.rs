@@ -4,7 +4,7 @@ use super::super::host_ui::HostUi;
 use crate::gc_tuner::{GcMode, MIN_GC_TIME_SLICE_MS, UI_MAX_GC_TIME_SLICE_MS};
 use crate::optimizations::{OptConfig, OptPreset};
 use crate::rendering::{
-    self, DlssMode, FrameSettingKind, RenderCommand, MAX_LIGHT_FADE_DISTANCE_M,
+    self, DlssMode, FrameSettingKind, MAX_LIGHT_FADE_DISTANCE_M, RenderCommand,
 };
 use crate::stats::UiSnapshot;
 use std::sync::atomic::Ordering;

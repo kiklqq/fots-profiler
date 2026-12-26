@@ -22,12 +22,14 @@ unsafe extern "C" fn child_trampoline<F: FnMut(&HostUi<'_>)>(
     api: *const UiApi,
     user_data: *mut c_void,
 ) {
-    if api.is_null() || user_data.is_null() {
-        return;
+    unsafe {
+        if api.is_null() || user_data.is_null() {
+            return;
+        }
+        let child = HostUi { ui, api: &*api };
+        let cb = &mut *(user_data as *mut F);
+        cb(&child);
     }
-    let child = HostUi { ui, api: &*api };
-    let cb = &mut *(user_data as *mut F);
-    cb(&child);
 }
 
 pub(super) struct HostUi<'a> {
