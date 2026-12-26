@@ -6,8 +6,18 @@ use super::MainThreadRenderState;
 use crate::rvas;
 use core::ffi::c_void;
 use fots_modloader_il2cpp::{Il2CppObject, MethodInfo, Vector3};
+use fots_modloader_sdk::generated::types;
+use fots_modloader_sdk::il2cpp::invoke::CachedRvaMethod;
 use fots_modloader_sdk::il2cpp::{read_field, write_value_field};
 use fots_modloader_sdk::log;
+
+static METHOD_GAME_MANAGER_REFRESH_TARGET_FRAME_RATE: CachedRvaMethod = CachedRvaMethod::new(
+    types::proto::GAME_MANAGER,
+    b"RefreshTargetFrameRate\0",
+    0,
+    rvas::GAME_MANAGER_REFRESH_TARGET_FRAME_RATE.method.rva,
+    "Proto.GameManager::RefreshTargetFrameRate",
+);
 
 type FnGetGameManagerInstance =
     unsafe extern "C" fn(method: *const MethodInfo) -> *mut Il2CppObject;
@@ -84,6 +94,43 @@ pub(super) unsafe fn get_game_manager(module_base: usize) -> Option<*mut Il2CppO
     );
     let gm = get_inst(core::ptr::null());
     is_unity_object_alive(gm).then_some(gm)
+}
+
+/// Read `(is_playing, is_paused, loading_scenes, loading_game)` from a live `Proto.GameManager`.
+pub(super) unsafe fn read_game_manager_world_state(
+    gm: *mut Il2CppObject,
+) -> (bool, bool, bool, bool) {
+    let is_playing = read_field::<u8>(gm, rvas::GAME_MANAGER_IS_PLAYING_OFFSET) != 0;
+    let is_paused = read_field::<u8>(gm, rvas::GAME_MANAGER_IS_PAUSED_OFFSET) != 0;
+    let loading_scenes = read_field::<u8>(gm, rvas::GAME_MANAGER_LOADING_SCENES_OFFSET) != 0;
+    let loading_game = read_field::<u8>(gm, rvas::GAME_MANAGER_LOADING_GAME_OFFSET) != 0;
+    (is_playing, is_paused, loading_scenes, loading_game)
+}
+
+/// Invoke `Proto.GameManager::RefreshTargetFrameRate()` (`0x843080`) via `il2cpp_runtime_invoke`
+/// so `Application.targetFrameRate` is restored from `Config.targetFrameRate` after returning
+/// from Pause Menu -> Main Menu -> Load Save (vanilla `GoToMainMenu` clears `isPaused` directly
+/// without calling `RefreshTargetFrameRate`, leaving the game capped at 30 FPS / 33.33 ms).
+pub(super) unsafe fn refresh_target_frame_rate(gm: *mut Il2CppObject) -> bool {
+    if !is_unity_object_alive(gm) {
+        return false;
+    }
+    match METHOD_GAME_MANAGER_REFRESH_TARGET_FRAME_RATE.call0(gm) {
+        Ok(_) => {
+            log::log_info(
+                "profiler-render",
+                "Refreshed GameManager targetFrameRate after scene reload",
+            );
+            true
+        }
+        Err(e) => {
+            log::log_warn(
+                "profiler-render",
+                format!("GameManager::RefreshTargetFrameRate failed: {e}"),
+            );
+            false
+        }
+    }
 }
 
 pub(super) unsafe fn get_local_player(gm: *mut Il2CppObject) -> Option<*mut Il2CppObject> {

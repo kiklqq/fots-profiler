@@ -17,23 +17,24 @@ mod tests;
 mod types;
 
 pub use types::{
-    select_nearest_n_lights, DlssMode, FrameSettingKind, FrameSettingsState, LightCandidate,
-    LightInspectorStats, RenderCommand, RenderingSnapshot, SceneAutoApplyTracker,
-    AUTO_APPLY_DEBOUNCE_SEC, MAX_LIGHT_FADE_DISTANCE_M, NEAREST_EVAL_INTERVAL_SEC,
-    SHADOW_FADE_RATIO,
+    select_nearest_n_lights, should_reset_caches_on_world_transition, DlssMode, FrameSettingKind,
+    FrameSettingsState, LightCandidate, LightInspectorStats, RenderCommand, RenderingSnapshot,
+    SceneAutoApplyTracker, WorldApplySignature, AUTO_APPLY_DEBOUNCE_SEC, MAX_LIGHT_FADE_DISTANCE_M,
+    NEAREST_EVAL_INTERVAL_SEC, SHADOW_FADE_RATIO,
 };
 
 use crate::optimizations::{self, OptPreset};
 use crate::probes;
 use camera::{
     apply_frame_settings_state, apply_optimize_npcs, get_game_manager,
-    restore_frame_settings_vanilla, set_dlss_mode, set_frame_setting, SavedCameraDlssState,
-    SavedFrameSettingsState, SavedOptimizeNpcsState, SavedPipelineDlssState,
+    read_game_manager_world_state, refresh_target_frame_rate, restore_frame_settings_vanilla,
+    set_dlss_mode, set_frame_setting, SavedCameraDlssState, SavedFrameSettingsState,
+    SavedOptimizeNpcsState, SavedPipelineDlssState,
 };
 use fots_modloader_sdk::log;
 use fots_modloader_sdk::safety::guard_ffi;
 use lights::{
-    apply_light_fade_now, apply_smart_shadows, read_lights_signature, refresh_inspector,
+    apply_light_fade_now, apply_smart_shadows, read_world_signature, refresh_inspector,
     restore_shadows_every_frame, set_shadow_resolution, update_nearest_dynamic_lights,
     SavedLightState,
 };
@@ -57,6 +58,8 @@ struct MainThreadRenderState {
     pub(super) saved_optimize_npcs: Option<SavedOptimizeNpcsState>,
     pub(super) auto_tracker: SceneAutoApplyTracker,
     seen_full_reset_gen: u64,
+    last_world_ready: bool,
+    needs_target_fps_refresh: bool,
     pub(super) last_nearest_eval_sec: f64,
     pub(super) last_applied_nearest_n: usize,
     pub(super) last_applied_light_fade: f32,
@@ -75,10 +78,22 @@ impl MainThreadRenderState {
             saved_optimize_npcs: None,
             auto_tracker: SceneAutoApplyTracker::default(),
             seen_full_reset_gen: 0,
+            last_world_ready: false,
+            needs_target_fps_refresh: false,
             last_nearest_eval_sec: 0.0,
             last_applied_nearest_n: 1,
             last_applied_light_fade: 0.0,
         }
+    }
+
+    fn clear_scene_caches(&mut self) {
+        self.saved_lights.clear();
+        self.saved_sectr_cull_shadows.clear();
+        self.saved_dlss = None;
+        self.saved_frame_settings = None;
+        self.saved_optimize_npcs = None;
+        self.snapshot.smart_shadows_active = false;
+        self.snapshot.smart_shadows_dynamic_count = 0;
     }
 }
 
@@ -245,23 +260,50 @@ pub unsafe fn process_on_main_thread(module_base: usize, now_sec: f64) -> Render
 
         let scene_gen = SCENE_CHANGE_GEN.load(Ordering::Acquire);
         let full_reset_gen = SCENE_FULL_RESET_GEN.load(Ordering::Acquire);
-        let lights_sig = get_game_manager(module_base).and_then(|gm| read_lights_signature(gm));
-        if full_reset_gen != st.seen_full_reset_gen {
+        let gm_opt = get_game_manager(module_base);
+        let (is_playing, is_paused, loading_scenes, loading_game) = gm_opt
+            .map(|gm| read_game_manager_world_state(gm))
+            .unwrap_or((false, false, false, false));
+        let world_ready = is_playing && !loading_scenes && !loading_game;
+        let world_sig = if world_ready {
+            gm_opt.and_then(|gm| read_world_signature(module_base, gm))
+        } else {
+            None
+        };
+
+        let transitioned_out_of_world =
+            should_reset_caches_on_world_transition(st.last_world_ready, world_ready);
+        if full_reset_gen != st.seen_full_reset_gen || transitioned_out_of_world {
             st.seen_full_reset_gen = full_reset_gen;
-            st.saved_lights.clear();
-            st.saved_sectr_cull_shadows.clear();
-            st.saved_dlss = None;
-            st.saved_frame_settings = None;
-            st.saved_optimize_npcs = None;
-            st.snapshot.smart_shadows_active = false;
-            st.snapshot.smart_shadows_dynamic_count = 0;
+            st.clear_scene_caches();
+            st.needs_target_fps_refresh = true;
+        }
+        if !world_ready {
+            st.needs_target_fps_refresh = true;
+        }
+        st.last_world_ready = world_ready;
+
+        if world_ready && !is_paused && st.needs_target_fps_refresh {
+            if let Some(gm) = gm_opt {
+                if refresh_target_frame_rate(gm) {
+                    st.needs_target_fps_refresh = false;
+                }
+            }
         }
 
         let cfg = optimizations::config();
-        if st
-            .auto_tracker
-            .poll(now_sec, scene_gen, lights_sig, AUTO_APPLY_DEBOUNCE_SEC)
-        {
+        if st.auto_tracker.poll_world(
+            now_sec,
+            scene_gen,
+            world_ready,
+            world_sig,
+            AUTO_APPLY_DEBOUNCE_SEC,
+        ) {
+            if let Some(gm) = gm_opt {
+                if !is_paused {
+                    let _ = refresh_target_frame_rate(gm);
+                }
+            }
             let active_preset = cfg.active_preset();
             if active_preset.spec().is_some() {
                 apply_preset_bundle(module_base, &mut st, active_preset, now_sec, true);

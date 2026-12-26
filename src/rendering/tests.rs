@@ -146,6 +146,46 @@ fn scene_auto_apply_tracker_debounces_1s_and_retriggers_on_scene_or_lights_chang
 }
 
 #[test]
+fn scene_auto_apply_retriggers_after_main_menu_and_save_reload_even_with_same_lights_sig() {
+    let mut tracker = SceneAutoApplyTracker::default();
+    let sig_a = WorldApplySignature {
+        gm_ptr: 0xAA00,
+        lights_ptr: 0x1000,
+        alive_lights: 671,
+        camera_ptr: 0xCA01,
+    };
+
+    // Initial load: world_ready transitions false -> true at t=10.0, matures at t=11.0.
+    assert!(!tracker.poll_world(9.0, 1, false, None, 1.0));
+    assert!(!tracker.poll_world(10.0, 1, true, Some(sig_a), 1.0));
+    assert!(!tracker.poll_world(10.9, 1, true, Some(sig_a), 1.0));
+    assert!(tracker.poll_world(11.0, 1, true, Some(sig_a), 1.0));
+    assert!(!tracker.poll_world(12.0, 1, true, Some(sig_a), 1.0));
+
+    // Return to Main Menu (world_ready=false, additive scene_gen unchanged or incremented).
+    assert!(should_reset_caches_on_world_transition(true, false));
+    assert!(!should_reset_caches_on_world_transition(false, true));
+    assert!(!tracker.poll_world(15.0, 1, false, None, 1.0));
+    // Mid-load: additive sub-scenes streaming while loadingScenes=true -> must NOT prematurely fire!
+    assert!(!tracker.poll_world(16.0, 2, false, Some(sig_a), 1.0));
+    assert!(!tracker.poll_world(19.0, 3, false, Some(sig_a), 1.0));
+
+    // Load finishes (world_ready=true) with the SAME lights_ptr & count -> MUST re-apply after 1s!
+    assert!(!tracker.poll_world(20.0, 3, true, Some(sig_a), 1.0));
+    assert!(!tracker.poll_world(20.9, 3, true, Some(sig_a), 1.0));
+    assert!(tracker.poll_world(21.0, 3, true, Some(sig_a), 1.0));
+    assert!(!tracker.poll_world(22.0, 3, true, Some(sig_a), 1.0));
+
+    // Camera recreated (new HDAdditionalCameraData pointer) -> MUST re-apply DLSS & FrameSettings!
+    let sig_new_cam = WorldApplySignature {
+        camera_ptr: 0xCA02,
+        ..sig_a
+    };
+    assert!(!tracker.poll_world(23.0, 3, true, Some(sig_new_cam), 1.0));
+    assert!(tracker.poll_world(24.0, 3, true, Some(sig_new_cam), 1.0));
+}
+
+#[test]
 fn read_bit_array_128_decodes_low_and_high_words() {
     let words: [u64; 2] = [
         (1u64 << 1) | (1u64 << 18) | (1u64 << 28),

@@ -316,25 +316,63 @@ pub fn select_nearest_n_lights(
         .collect()
 }
 
-/// Pure-Rust debounce helper that arms a one-shot auto-apply timer whenever a scene loads
-/// or the `GameManager.lights` array identity/count changes to a non-empty list.
+/// Identity snapshot of the live world objects that an Optimizer preset targets.
+///
+/// Capturing `gm_ptr`, `lights_ptr`, `alive_lights`, and `camera_ptr` ensures additive scene
+/// reloads (such as `Scene -> Main Menu -> Load Save`) always trigger a clean re-apply even when
+/// `LoadSceneMode.Single` never fires or the light array is populated gradually.
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct WorldApplySignature {
+    pub gm_ptr: usize,
+    pub lights_ptr: usize,
+    pub alive_lights: usize,
+    pub camera_ptr: usize,
+}
+
+/// Returns `true` when transitioning out of a playable world (e.g. returning to Main Menu or
+/// starting a save reload) so stale cached light/camera/SECTR pointers must be purged.
+#[inline]
+pub const fn should_reset_caches_on_world_transition(prev_ready: bool, cur_ready: bool) -> bool {
+    prev_ready && !cur_ready
+}
+
+/// Pure-Rust debounce helper that arms a one-shot auto-apply timer whenever a playable world
+/// becomes ready after Main Menu / save reload, a scene loads, or the live world signature
+/// (`GameManager`, alive lights, or camera) changes.
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct SceneAutoApplyTracker {
-    applied_signature: Option<(usize, usize)>,
+    applied_signature: Option<WorldApplySignature>,
     pending_due_sec: Option<f64>,
     seen_scene_gen: u64,
+    was_world_ready: bool,
 }
 
 impl SceneAutoApplyTracker {
-    /// Advance tracker state on main thread; returns `true` when the 1s debounce has matured
-    /// and auto preset / Smart Shadows should execute now.
-    pub fn poll(
+    /// Advance tracker state on the Unity main thread; returns `true` once `world_ready` is true,
+    /// alive lights are present, and the debounce window has matured.
+    pub fn poll_world(
         &mut self,
         now_sec: f64,
         scene_gen: u64,
-        lights_sig: Option<(usize, usize)>,
+        world_ready: bool,
+        world_sig: Option<WorldApplySignature>,
         debounce_sec: f64,
     ) -> bool {
+        if !world_ready {
+            self.was_world_ready = false;
+            self.seen_scene_gen = scene_gen;
+            self.applied_signature = None;
+            self.pending_due_sec = None;
+            return false;
+        }
+
+        if !self.was_world_ready {
+            self.was_world_ready = true;
+            self.seen_scene_gen = scene_gen;
+            self.applied_signature = None;
+            self.pending_due_sec = None;
+        }
+
         if scene_gen != self.seen_scene_gen {
             self.seen_scene_gen = scene_gen;
             self.applied_signature = None;
@@ -342,11 +380,10 @@ impl SceneAutoApplyTracker {
             return false;
         }
 
-        let Some((ptr, count)) = lights_sig.filter(|&(_, c)| c > 0) else {
+        let Some(sig) = world_sig.filter(|s| s.alive_lights > 0) else {
             return false;
         };
 
-        let sig = (ptr, count);
         if self.applied_signature != Some(sig) && self.pending_due_sec.is_none() {
             self.pending_due_sec = Some(now_sec + debounce_sec);
             return false;
@@ -362,8 +399,25 @@ impl SceneAutoApplyTracker {
         false
     }
 
-    pub fn mark_applied(&mut self, lights_sig: Option<(usize, usize)>) {
-        if let Some(sig) = lights_sig.filter(|&(_, c)| c > 0) {
+    /// Backward-compatible wrapper for callers passing `(lights_ptr, count)` with `world_ready = true`.
+    pub fn poll(
+        &mut self,
+        now_sec: f64,
+        scene_gen: u64,
+        lights_sig: Option<(usize, usize)>,
+        debounce_sec: f64,
+    ) -> bool {
+        let world_sig = lights_sig.map(|(lights_ptr, alive_lights)| WorldApplySignature {
+            gm_ptr: 1,
+            lights_ptr,
+            alive_lights,
+            camera_ptr: 1,
+        });
+        self.poll_world(now_sec, scene_gen, true, world_sig, debounce_sec)
+    }
+
+    pub fn mark_applied(&mut self, world_sig: Option<WorldApplySignature>) {
+        if let Some(sig) = world_sig.filter(|s| s.alive_lights > 0) {
             self.applied_signature = Some(sig);
         }
         self.pending_due_sec = None;

@@ -3,10 +3,18 @@
 /// `UnityEngine.Object.m_CachedPtr` (`IntPtr`, non-zero when native Unity object is alive).
 pub const UNITY_OBJECT_CACHED_PTR_OFFSET: usize = 0x10;
 
+/// `Proto.GameManager.isPlaying` (`bool`: false in Main Menu, true while in a loaded world).
+pub const GAME_MANAGER_IS_PLAYING_OFFSET: usize = 0x311;
+/// `Proto.GameManager.isPaused` (`bool`: true while the pause menu is open).
+pub const GAME_MANAGER_IS_PAUSED_OFFSET: usize = 0x312;
 /// `Proto.GameManager.localPlayer` (`Proto.PlayerManager`).
 pub const GAME_MANAGER_PLAYER_OFFSET: usize = 0x370;
 /// `Proto.GameManager.lights` (`Util.HDLight[]`).
 pub const GAME_MANAGER_LIGHTS_OFFSET: usize = 0x478;
+/// `Proto.GameManager.loadingScenes` (`bool`: true while additive scenes are streaming in).
+pub const GAME_MANAGER_LOADING_SCENES_OFFSET: usize = 0x488;
+/// `Proto.GameManager.loadingGame` (`bool`: true while `LoadGame` is restoring a save).
+pub const GAME_MANAGER_LOADING_GAME_OFFSET: usize = 0x489;
 
 /// `Proto.PlayerManager.<cameraController>k__BackingField` (`Proto.CameraController`).
 pub const PLAYER_MANAGER_CAMERA_CONTROLLER_OFFSET: usize = 0x310;

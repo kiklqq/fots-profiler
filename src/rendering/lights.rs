@@ -2,12 +2,13 @@
 //! shadow resolution, and opt-in offscreen skinning controls.
 
 use super::camera::{
-    active_camera_world_position, component_world_position, get_game_manager, inspect_camera,
-    is_unity_object_alive,
+    active_camera_world_position, component_world_position, get_game_manager, get_hd_camera_data,
+    inspect_camera, is_unity_object_alive,
 };
 use super::sectr::{apply_sectr_cull_shadows, inspect_sectr_cameras};
 use super::types::{
-    select_nearest_n_lights, LightCandidate, LightInspectorStats, SHADOW_FADE_RATIO,
+    select_nearest_n_lights, LightCandidate, LightInspectorStats, WorldApplySignature,
+    SHADOW_FADE_RATIO,
 };
 use super::MainThreadRenderState;
 use crate::optimizations;
@@ -107,10 +108,30 @@ pub(super) fn compute_capped_fade(orig: f32, cap_m: f32) -> f32 {
     }
 }
 
-pub(super) unsafe fn read_lights_signature(gm: *mut Il2CppObject) -> Option<(usize, usize)> {
+pub(super) unsafe fn read_world_signature(
+    module_base: usize,
+    gm: *mut Il2CppObject,
+) -> Option<WorldApplySignature> {
     let lights_ptr: *mut Il2CppObject = read_field(gm, rvas::GAME_MANAGER_LIGHTS_OFFSET);
     let arr = Il2CppArray::<*mut Il2CppObject>::from_raw(lights_ptr)?;
-    Some((lights_ptr as usize, arr.len()))
+    let mut alive_lights = 0usize;
+    for &entry in arr.as_slice() {
+        if entry.is_null() {
+            continue;
+        }
+        let sd: *mut Il2CppObject = read_field(entry, rvas::HD_LIGHT_ENTRY_SD_OFFSET);
+        let hd: *mut Il2CppObject = read_field(entry, rvas::HD_LIGHT_ENTRY_HD_OFFSET);
+        if is_unity_object_alive(sd) && is_unity_object_alive(hd) {
+            alive_lights += 1;
+        }
+    }
+    let camera_ptr = get_hd_camera_data(module_base, gm).map_or(0, |c| c as usize);
+    Some(WorldApplySignature {
+        gm_ptr: gm as usize,
+        lights_ptr: lights_ptr as usize,
+        alive_lights,
+        camera_ptr,
+    })
 }
 
 unsafe fn for_each_ship_light<F>(gm: *mut Il2CppObject, mut f: F)
@@ -301,7 +322,8 @@ pub(super) unsafe fn apply_smart_shadows(
     st.last_nearest_eval_sec = now_sec;
     st.last_applied_nearest_n = nearest_n;
     st.last_applied_light_fade = fade_cap;
-    st.auto_tracker.mark_applied(read_lights_signature(gm));
+    st.auto_tracker
+        .mark_applied(read_world_signature(module_base, gm));
 
     if cfg.sectr_cull_shadows_off.load(Ordering::Relaxed) {
         apply_sectr_cull_shadows(module_base, st, true, true);

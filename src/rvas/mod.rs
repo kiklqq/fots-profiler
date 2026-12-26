@@ -168,6 +168,17 @@ pub const GAME_MANAGER_GET_INSTANCE: VerifiedRva = VerifiedRva::new(
     "Proto_GameManager_o*(const MethodInfo* method)",
 );
 
+/// Restores `Application.targetFrameRate` from `Config.targetFrameRate` (unpaused) vs
+/// `Config.targetFrameRateWhenPaused` (paused). Vanilla `GoToMainMenu()` zeroes `isPaused`
+/// directly without calling this, leaving `targetFrameRate` stuck at 30 FPS after reload.
+pub const GAME_MANAGER_REFRESH_TARGET_FRAME_RATE: VerifiedRva = VerifiedRva::new(
+    "Proto.GameManager$$RefreshTargetFrameRate",
+    0x843080,
+    1,
+    false,
+    "void(Proto_GameManager_o* __this, const MethodInfo* method)",
+);
+
 /// Property setter `set_shadowUpdateMode` (shares code with alias `SetShadowUpdateMode` on same class).
 pub const HD_LIGHT_DATA_SET_SHADOW_UPDATE_MODE: VerifiedRva = VerifiedRva::new(
     "UnityEngine.Rendering.HighDefinition.HDAdditionalLightData$$set_shadowUpdateMode",
@@ -343,7 +354,7 @@ pub const BEHAVIOR_MANAGER_TICK: VerifiedRva = VerifiedRva::new(
 
 // --- Focused QPC Method Probes & Stutter Targets (all count=1 non-ICF in script.json) ---
 
-/// Already hooked by `fots-modloader-sdk` bootstrap; measured via tick callback rather than double-hooked.
+/// Already hooked by `fots-sdk` bootstrap; measured via tick callback rather than double-hooked.
 pub const GAME_MANAGER_UPDATE: VerifiedRva = VerifiedRva::new(
     "Proto.GameManager$$Update",
     0x848930,
@@ -442,7 +453,7 @@ pub const PLAYER_MANAGER_AUTOSAVE: VerifiedRva = VerifiedRva::new(
     "void(Proto_PlayerManager_o* __this, const MethodInfo* method)",
 );
 
-/// All hook targets installed by `fots-profiler` (excludes `GAME_MANAGER_UPDATE` owned by `fots-modloader-sdk`).
+/// All hook targets installed by `fots-profiler` (excludes `GAME_MANAGER_UPDATE` owned by `fots-sdk`).
 pub const ALL_HOOK_TARGETS: &[VerifiedRva] = &[
     DEBUG_LOG_HANDLER_INTERNAL_LOG,
     DEBUG_LOG_HANDLER_INTERNAL_LOG_EXCEPTION,
@@ -480,6 +491,7 @@ pub const ALL_PROFILER_CALL_RVAS: &[VerifiedRva] = &[
 /// All callable (non-hooked) rendering, Smart Shadows, SECTR, DLSS, HDRP camera, and skinning RVAs.
 pub const ALL_RENDERING_CALL_RVAS: &[VerifiedRva] = &[
     GAME_MANAGER_GET_INSTANCE,
+    GAME_MANAGER_REFRESH_TARGET_FRAME_RATE,
     HD_LIGHT_DATA_SET_SHADOW_UPDATE_MODE,
     HD_LIGHT_DATA_SET_SHADOW_RES_OVERRIDE,
     HD_LIGHT_DATA_SET_SHADOW_RESOLUTION,
@@ -585,5 +597,31 @@ mod tests {
             PLAYER_MANAGER_OPTIMIZE_NPCS_OFFSET,
             fots_modloader_sdk::generated::offsets::proto::player_manager::instance::OPTIMIZE_NPCS
         );
+        assert_eq!(
+            GAME_MANAGER_IS_PLAYING_OFFSET,
+            fots_modloader_sdk::generated::offsets::proto::game_manager::instance::IS_PLAYING
+        );
+        assert_eq!(
+            GAME_MANAGER_IS_PAUSED_OFFSET,
+            fots_modloader_sdk::generated::offsets::proto::game_manager::instance::IS_PAUSED
+        );
+        assert_eq!(
+            GAME_MANAGER_LOADING_SCENES_OFFSET,
+            fots_modloader_sdk::generated::offsets::proto::game_manager::instance::LOADING_SCENES
+        );
+        assert_eq!(
+            GAME_MANAGER_LOADING_GAME_OFFSET,
+            fots_modloader_sdk::generated::offsets::proto::game_manager::instance::LOADING_GAME
+        );
+        assert_eq!(
+            GAME_MANAGER_REFRESH_TARGET_FRAME_RATE.method.rva,
+            fots_modloader_sdk::generated::rvas::proto::game_manager::REFRESH_TARGET_FRAME_RATE.rva
+        );
+        const {
+            assert!(
+                !fots_modloader_sdk::generated::rvas::proto::game_manager::REFRESH_TARGET_FRAME_RATE
+                    .icf_shared
+            );
+        }
     }
 }
