@@ -164,11 +164,6 @@ macro_rules! define_simple_probe {
 }
 
 define_simple_probe!(
-    ORIG_CHAR_LATE_UPDATE,
-    detour_char_late_update,
-    ProbeId::CharacterLateUpdate
-);
-define_simple_probe!(
     ORIG_SECTR_ON_PRE_CULL,
     detour_sectr_on_pre_cull,
     ProbeId::SectrCullingCameraOnPreCull
@@ -403,7 +398,7 @@ pub unsafe fn install_hooks(module_base: usize) -> Result<usize, String> {
 }
 
 /// Install all focused QPC probe and MP client-AI suppression detours on `GameAssembly.dll`,
-/// routing through `host_hooks` when running as a `fots-modloader` plugin.
+/// routing through `host_hooks` when running as a `fots-loader` plugin.
 ///
 /// # Safety
 /// `module_base` must be the loaded base address of verified `GameAssembly.dll`.
@@ -432,11 +427,8 @@ pub unsafe fn install_hooks_with_host(
             detour_behavior_tick as *mut c_void,
             &ORIG_BEHAVIOR_TICK,
         ),
-        (
-            rvas::CHARACTER_LATE_UPDATE,
-            detour_char_late_update as *mut c_void,
-            &ORIG_CHAR_LATE_UPDATE,
-        ),
+        // Intentionally do NOT hook `Proto.Character::LateUpdate` (`0x73AF80`): reserved for
+        // gameplay mods such as `multiplayer.dll` so MinHook never collides on `0x73AF80`.
         (
             rvas::HD_RENDER_PIPELINE_RENDER,
             detour_hdrp_render as *mut c_void,
@@ -589,8 +581,14 @@ mod tests {
             _detour: *mut c_void,
             out_orig: *mut *mut c_void,
         ) -> u64 {
-            // Simulate Proto.Character::LateUpdate already hooked by multiplayer.dll.
-            if icf_shared != 0 || rva == 0 || rva == rvas::CHARACTER_LATE_UPDATE.method.rva {
+            // `profiler.dll` must never attempt to hook `Proto.Character::LateUpdate` (0x73AF80).
+            assert_ne!(
+                rva,
+                rvas::CHARACTER_LATE_UPDATE.method.rva,
+                "profiler must not claim Proto.Character::LateUpdate (0x73AF80)"
+            );
+            // Simulate another probe RVA already claimed by a higher-priority mod.
+            if icf_shared != 0 || rva == 0 || rva == rvas::FPS_CUSTOM_LIGHT_UPDATE.method.rva {
                 return 0;
             }
             if !out_orig.is_null() {
@@ -627,19 +625,19 @@ mod tests {
         };
 
         remove_hooks();
-        ORIG_CHAR_LATE_UPDATE.store(0xDEAD_BEEF, Ordering::Release);
+        ORIG_FPS_CUSTOM_LIGHT_UPDATE.store(0xDEAD_BEEF, Ordering::Release);
 
         let installed = unsafe { install_hooks_with_host(0x1_8000_0000, Some(api)) }
             .expect("claimed probe RVA should be skipped instead of failing install");
-        assert_eq!(installed, 12);
-        assert_eq!(ORIG_CHAR_LATE_UPDATE.load(Ordering::Acquire), 0);
+        assert_eq!(installed, 11);
+        assert_eq!(ORIG_FPS_CUSTOM_LIGHT_UPDATE.load(Ordering::Acquire), 0);
         assert_eq!(
             ORIG_BEHAVIOR_UPDATE.load(Ordering::Acquire),
             0x2000_0000 + rvas::BEHAVIOR_MANAGER_UPDATE.method.rva
         );
-        assert_eq!(ENABLED.load(Ordering::Relaxed), 12);
+        assert_eq!(ENABLED.load(Ordering::Relaxed), 11);
 
         remove_hooks();
-        assert_eq!(REMOVED.load(Ordering::Relaxed), 12);
+        assert_eq!(REMOVED.load(Ordering::Relaxed), 11);
     }
 }
