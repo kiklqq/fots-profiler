@@ -5,6 +5,7 @@ on:
     branches: [develop, prod]
   pull_request:
     branches: [develop, prod]
+  workflow_dispatch:
 
 jobs:
   ci:
@@ -14,4 +15,4 @@ jobs:
     with:
       artifacts: "target/release/profiler.dll"
       artifact_name: fots-profiler-win64
-      publish_release: ${{ github.event_name == 'push' && github.ref == 'refs/heads/prod' }}
+      publish_release: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/prod' }}
