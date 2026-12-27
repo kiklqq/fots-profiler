@@ -1,15 +1,17 @@
-//! `Profiler -> Optimizer` sub-tab rendered through `fots_modloader_abi::UiApi`.
+//! `Profiler -> Optimizer` sub-tab rendered through [`fots_modloader_sdk::ui::Ui`].
 
-use super::super::host_ui::HostUi;
-use crate::gc_tuner::{GcMode, MIN_GC_TIME_SLICE_MS, UI_MAX_GC_TIME_SLICE_MS};
+#![forbid(unsafe_code)]
+
+use crate::gc_tuner::{GC_MODES, MIN_GC_TIME_SLICE_MS, UI_MAX_GC_TIME_SLICE_MS};
 use crate::optimizations::{OptConfig, OptPreset};
 use crate::rendering::{
     self, DlssMode, FrameSettingKind, MAX_LIGHT_FADE_DISTANCE_M, RenderCommand,
 };
 use crate::stats::UiSnapshot;
+use fots_modloader_sdk::ui::{Color32, Ui};
 use std::sync::atomic::Ordering;
 
-pub(super) fn draw_subtab_optimizer(ui: &HostUi<'_>, snap: &UiSnapshot, cfg: &OptConfig) {
+pub(super) fn draw_subtab_optimizer(ui: &mut Ui<'_>, snap: &UiSnapshot, cfg: &OptConfig) {
     let r = &snap.rendering;
     let active_preset = cfg.active_preset();
 
@@ -30,8 +32,8 @@ pub(super) fn draw_subtab_optimizer(ui: &HostUi<'_>, snap: &UiSnapshot, cfg: &Op
 
     ui.heading("1. Smart Shadows, SECTR & Light Fade");
     if ui.atomic_checkbox(
-        &cfg.smart_shadows_auto,
         "Auto Smart Shadows (OnEnable static lights + nearest-N dynamic)",
+        &cfg.smart_shadows_auto,
     ) {
         cfg.set_preset(OptPreset::Custom);
         if cfg.smart_shadows_auto.load(Ordering::Relaxed) {
@@ -43,7 +45,7 @@ pub(super) fn draw_subtab_optimizer(ui: &HostUi<'_>, snap: &UiSnapshot, cfg: &Op
         .smart_shadows_nearest_n
         .load(Ordering::Relaxed)
         .clamp(0, 4);
-    if ui.slider_i32("Nearest Dynamic Lights", &mut nearest_n, 0, 4) {
+    if ui.slider_i32("Nearest Dynamic Lights", &mut nearest_n, 0..=4) {
         cfg.set_preset(OptPreset::Custom);
         cfg.smart_shadows_nearest_n
             .store(nearest_n.clamp(0, 4), Ordering::Relaxed);
@@ -53,8 +55,7 @@ pub(super) fn draw_subtab_optimizer(ui: &HostUi<'_>, snap: &UiSnapshot, cfg: &Op
     if ui.slider_f32(
         "Light Fade Distance (m)",
         &mut light_fade,
-        0.0,
-        MAX_LIGHT_FADE_DISTANCE_M,
+        0.0..=MAX_LIGHT_FADE_DISTANCE_M,
     ) {
         cfg.set_preset(OptPreset::Custom);
         cfg.set_light_fade_distance(light_fade);
@@ -62,8 +63,8 @@ pub(super) fn draw_subtab_optimizer(ui: &HostUi<'_>, snap: &UiSnapshot, cfg: &Op
     }
 
     if ui.atomic_checkbox(
-        &cfg.sectr_cull_shadows_off,
         "SECTR CullShadows = 0 (skip off-sector shadow un-culling)",
+        &cfg.sectr_cull_shadows_off,
     ) {
         cfg.set_preset(OptPreset::Custom);
         let disable = cfg.sectr_cull_shadows_off.load(Ordering::Relaxed);
@@ -113,8 +114,8 @@ pub(super) fn draw_subtab_optimizer(ui: &HostUi<'_>, snap: &UiSnapshot, cfg: &Op
     ui.heading("2. Offscreen Skinning (Opt-In)");
     ui.horizontal(|ui| {
         if ui.atomic_checkbox(
-            &cfg.auto_offscreen_skinning,
             "Auto Disable Offscreen Skinning (after scene load)",
+            &cfg.auto_offscreen_skinning,
         ) && cfg.auto_offscreen_skinning.load(Ordering::Relaxed)
         {
             rendering::enqueue(RenderCommand::DisableOffscreenSkinning);
@@ -133,9 +134,9 @@ pub(super) fn draw_subtab_optimizer(ui: &HostUi<'_>, snap: &UiSnapshot, cfg: &Op
         ui.heading("3. NVIDIA DLSS");
         let status = r.dlss_status_label();
         if !r.dlss_detected {
-            ui.colored_label(240, 160, 80, &status);
+            ui.colored_label(Color32::rgb(240, 160, 80), &status);
         } else if r.dlss_mode != DlssMode::Off && r.dlss_camera_can_render {
-            ui.colored_label(95, 220, 120, &status);
+            ui.colored_label(Color32::rgb(95, 220, 120), &status);
         } else {
             ui.label(&status);
         }
@@ -167,12 +168,12 @@ pub(super) fn draw_subtab_optimizer(ui: &HostUi<'_>, snap: &UiSnapshot, cfg: &Op
 
     ui.heading("5. Engine Cleanup & CPU Fixes");
     if ui.atomic_checkbox(
-        &cfg.fix_detect_operables,
         "Fix DetectOperables Churn (+0xB08 250ms debounce)",
+        &cfg.fix_detect_operables,
     ) {
         cfg.set_preset(OptPreset::Custom);
     }
-    if ui.atomic_checkbox(&cfg.optimize_npcs, "Optimize NPCs (PlayerManager)") {
+    if ui.atomic_checkbox("Optimize NPCs (PlayerManager)", &cfg.optimize_npcs) {
         cfg.set_preset(OptPreset::Custom);
         let en = cfg.optimize_npcs.load(Ordering::Relaxed);
         rendering::enqueue(RenderCommand::SetOptimizeNpcs(en));
@@ -185,20 +186,20 @@ pub(super) fn draw_subtab_optimizer(ui: &HostUi<'_>, snap: &UiSnapshot, cfg: &Op
         cfg.drop_unity_exception_logs
             .store(disable_logs, Ordering::Relaxed);
     }
-    ui.atomic_checkbox(&cfg.silence_grove_bt_print, "Silence Grove.BTBase::Print");
-    ui.atomic_checkbox(&cfg.skip_missing_watchfiles, "Fix WatchFiles");
-    ui.atomic_checkbox(&cfg.high_bg_load_priority, "High Background Load Priority");
-    if ui.atomic_checkbox(&cfg.throttle_reflection_probes, "Throttle ReflectionProbes") {
+    ui.atomic_checkbox("Silence Grove.BTBase::Print", &cfg.silence_grove_bt_print);
+    ui.atomic_checkbox("Fix WatchFiles", &cfg.skip_missing_watchfiles);
+    ui.atomic_checkbox("High Background Load Priority", &cfg.high_bg_load_priority);
+    if ui.atomic_checkbox("Throttle ReflectionProbes", &cfg.throttle_reflection_probes) {
         cfg.set_preset(OptPreset::Custom);
     }
-    ui.atomic_checkbox(&cfg.prefetch_actors_asset, "Prefetch Actors Asset");
+    ui.atomic_checkbox("Prefetch Actors Asset", &cfg.prefetch_actors_asset);
 
     ui.separator();
     ui.heading("6. Garbage Collector (Boehm)");
     let cur_gc_mode = cfg.gc_mode();
     ui.horizontal(|ui| {
         ui.label("GC Mode:");
-        for mode in GcMode::ALL {
+        for mode in GC_MODES {
             if ui.selectable_tab(mode.label(), cur_gc_mode == mode) {
                 cfg.set_preset(OptPreset::Custom);
                 cfg.set_gc_mode(mode);
@@ -211,8 +212,7 @@ pub(super) fn draw_subtab_optimizer(ui: &HostUi<'_>, snap: &UiSnapshot, cfg: &Op
     if ui.slider_f32(
         "GC Time Slice (ms)",
         &mut gc_slice_ms,
-        MIN_GC_TIME_SLICE_MS,
-        UI_MAX_GC_TIME_SLICE_MS,
+        MIN_GC_TIME_SLICE_MS..=UI_MAX_GC_TIME_SLICE_MS,
     ) {
         cfg.set_preset(OptPreset::Custom);
         cfg.set_gc_time_slice_ms(gc_slice_ms);

@@ -8,8 +8,8 @@ mod tests;
 
 pub use detect_operables::{DETECT_OPERABLES_DEBOUNCE_MS, OperableDebounceTracker};
 pub use hooks::{
-    install_hooks, install_hooks_with_host, maybe_start_asset_prefetch, remove_hooks,
-    resolve_il2cpp_icall, sync_background_loading_priority_on_main_thread,
+    install_hooks, install_hooks_with_manager, maybe_start_asset_prefetch, remove_hooks,
+    set_exe_dir, sync_background_loading_priority_on_main_thread,
 };
 pub use presets::{OptPreset, PRESET_BALANCED, PRESET_PERFORMANCE, PRESET_QUALITY, PresetSpec};
 
@@ -24,7 +24,7 @@ use crate::gc_tuner::{
 };
 use crate::rendering::MAX_LIGHT_FADE_DISTANCE_M;
 use crate::stats::ActiveFlagsSnapshot;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
 
 /// Atomic runtime configuration shared between the Unity main thread, hooked detours,
 /// and the DX11 `egui` render thread.
@@ -250,24 +250,18 @@ pub fn config() -> &'static OptConfig {
     &OPT_CONFIG
 }
 
-/// Optional external predicate registered by `fots-host` / `plugin` (e.g., `suppress_client_ai`).
-static CLIENT_AI_SUPPRESS_PREDICATE: AtomicUsize = AtomicUsize::new(0);
+/// Process-wide flag synchronized from `modloader.dll`'s shared `"suppress_client_ai"` flag.
+static CLIENT_AI_SUPPRESS_ACTIVE: AtomicBool = AtomicBool::new(false);
 
-/// Register a decoupled predicate returning `true` when client-side AI ticks should be suppressed.
-pub fn set_client_ai_suppress_hook(predicate: fn() -> bool) {
-    CLIENT_AI_SUPPRESS_PREDICATE.store(predicate as usize, Ordering::Release);
+/// Update whether the host shared flag requests suppressing client-side AI ticks.
+#[inline]
+pub fn set_client_ai_suppressed(active: bool) {
+    CLIENT_AI_SUPPRESS_ACTIVE.store(active, Ordering::Relaxed);
 }
 
-/// Returns `true` when client-side AI suppression is enabled AND the external predicate is active.
+/// Returns `true` when client-side AI suppression is enabled AND the shared flag is active.
 #[inline]
 pub fn should_suppress_client_ai_now() -> bool {
-    if !config().suppress_client_ai_enabled.load(Ordering::Relaxed) {
-        return false;
-    }
-    let addr = CLIENT_AI_SUPPRESS_PREDICATE.load(Ordering::Acquire);
-    if addr == 0 {
-        return false;
-    }
-    let f: fn() -> bool = unsafe { core::mem::transmute(addr) };
-    f()
+    config().suppress_client_ai_enabled.load(Ordering::Relaxed)
+        && CLIENT_AI_SUPPRESS_ACTIVE.load(Ordering::Relaxed)
 }

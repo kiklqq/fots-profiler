@@ -321,3 +321,24 @@ fn internal_log_and_exception_detours_respect_drop_and_fallback_flags() {
     ORIG_INTERNAL_LOG.store(prev_log, Ordering::Release);
     ORIG_INTERNAL_LOG_EXCEPTION.store(prev_exc, Ordering::Release);
 }
+
+#[test]
+fn client_ai_suppression_requires_both_config_flag_and_host_flag() {
+    let cfg = config();
+    let prev_cfg = cfg.suppress_client_ai_enabled.swap(false, Ordering::AcqRel);
+    set_client_ai_suppressed(false);
+    assert!(!should_suppress_client_ai_now());
+
+    set_client_ai_suppressed(true);
+    assert!(!should_suppress_client_ai_now());
+
+    cfg.suppress_client_ai_enabled
+        .store(true, Ordering::Release);
+    assert!(should_suppress_client_ai_now());
+
+    set_client_ai_suppressed(false);
+    assert!(!should_suppress_client_ai_now());
+
+    cfg.suppress_client_ai_enabled
+        .store(prev_cfg, Ordering::Release);
+}

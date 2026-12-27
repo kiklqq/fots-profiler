@@ -5,29 +5,15 @@ use super::MainThreadRenderState;
 use super::types::{DlssMode, FrameSettingKind, FrameSettingsState};
 use crate::rvas;
 use core::ffi::c_void;
-use fots_modloader_il2cpp::{Il2CppObject, MethodInfo, Vector3};
-use fots_modloader_sdk::generated::types;
-use fots_modloader_sdk::il2cpp::invoke::CachedRvaMethod;
+use fots_modloader_il2cpp::{Il2CppObject, MethodInfo};
+use fots_modloader_sdk::game::MainThread;
+use fots_modloader_sdk::game::proto::GameManager;
+use fots_modloader_sdk::game::unity::Component;
 use fots_modloader_sdk::il2cpp::{read_field, write_value_field};
 use fots_modloader_sdk::log;
 
-static METHOD_GAME_MANAGER_REFRESH_TARGET_FRAME_RATE: CachedRvaMethod = CachedRvaMethod::new(
-    types::proto::GAME_MANAGER,
-    b"RefreshTargetFrameRate\0",
-    0,
-    rvas::GAME_MANAGER_REFRESH_TARGET_FRAME_RATE.method.rva,
-    "Proto.GameManager::RefreshTargetFrameRate",
-);
-
-type FnGetGameManagerInstance =
-    unsafe extern "C" fn(method: *const MethodInfo) -> *mut Il2CppObject;
 type FnGetHdCameraData =
     unsafe extern "C" fn(this: *mut Il2CppObject, method: *const MethodInfo) -> *mut Il2CppObject;
-type FnGetMainCamera = unsafe extern "C" fn(method: *const MethodInfo) -> *mut Il2CppObject;
-type FnGetTransform =
-    unsafe extern "C" fn(this: *mut Il2CppObject, method: *const MethodInfo) -> *mut Il2CppObject;
-type FnGetPosition =
-    unsafe extern "C" fn(this: *mut Il2CppObject, method: *const MethodInfo) -> Vector3;
 type FnBitArray128SetItem =
     unsafe extern "C" fn(this: *mut c_void, index: u32, value: bool, method: *const MethodInfo);
 type FnFrameSettingsSetEnabled =
@@ -90,70 +76,35 @@ pub(super) unsafe fn read_bit_array_128(base_ptr: *const u8, bit_index: u32) -> 
     }
 }
 
-pub(super) unsafe fn get_game_manager(module_base: usize) -> Option<*mut Il2CppObject> {
-    unsafe {
-        let get_inst: FnGetGameManagerInstance = core::mem::transmute(
-            (module_base + rvas::GAME_MANAGER_GET_INSTANCE.method.rva) as *const c_void,
-        );
-        let gm = get_inst(core::ptr::null());
-        is_unity_object_alive(gm).then_some(gm)
-    }
-}
-
-/// Read `(is_playing, is_paused, loading_scenes, loading_game)` from a live `Proto.GameManager`.
-pub(super) unsafe fn read_game_manager_world_state(
-    gm: *mut Il2CppObject,
-) -> (bool, bool, bool, bool) {
-    unsafe {
-        let is_playing = read_field::<u8>(gm, rvas::GAME_MANAGER_IS_PLAYING_OFFSET) != 0;
-        let is_paused = read_field::<u8>(gm, rvas::GAME_MANAGER_IS_PAUSED_OFFSET) != 0;
-        let loading_scenes = read_field::<u8>(gm, rvas::GAME_MANAGER_LOADING_SCENES_OFFSET) != 0;
-        let loading_game = read_field::<u8>(gm, rvas::GAME_MANAGER_LOADING_GAME_OFFSET) != 0;
-        (is_playing, is_paused, loading_scenes, loading_game)
-    }
-}
-
-/// Invoke `Proto.GameManager::RefreshTargetFrameRate()` (`0x843080`) via `il2cpp_runtime_invoke`
-/// so `Application.targetFrameRate` is restored from `Config.targetFrameRate` after returning
+/// Invoke `Proto.GameManager::RefreshTargetFrameRate()` (`0x843080`) via `fots-sdk` so
+/// `Application.targetFrameRate` is restored from `Config.targetFrameRate` after returning
 /// from Pause Menu -> Main Menu -> Load Save (vanilla `GoToMainMenu` clears `isPaused` directly
 /// without calling `RefreshTargetFrameRate`, leaving the game capped at 30 FPS / 33.33 ms).
-pub(super) unsafe fn refresh_target_frame_rate(gm: *mut Il2CppObject) -> bool {
-    unsafe {
-        if !is_unity_object_alive(gm) {
-            return false;
+pub(super) fn refresh_target_frame_rate(gm: GameManager<'_>) -> bool {
+    match gm.refresh_target_frame_rate() {
+        Ok(()) => {
+            log::log_info(
+                "profiler-render",
+                "Refreshed GameManager targetFrameRate after scene reload",
+            );
+            true
         }
-        match METHOD_GAME_MANAGER_REFRESH_TARGET_FRAME_RATE.call0(gm) {
-            Ok(_) => {
-                log::log_info(
-                    "profiler-render",
-                    "Refreshed GameManager targetFrameRate after scene reload",
-                );
-                true
-            }
-            Err(e) => {
-                log::log_warn(
-                    "profiler-render",
-                    format!("GameManager::RefreshTargetFrameRate failed: {e}"),
-                );
-                false
-            }
+        Err(e) => {
+            log::log_warn(
+                "profiler-render",
+                format!("GameManager::RefreshTargetFrameRate failed: {e}"),
+            );
+            false
         }
-    }
-}
-
-pub(super) unsafe fn get_local_player(gm: *mut Il2CppObject) -> Option<*mut Il2CppObject> {
-    unsafe {
-        let player: *mut Il2CppObject = read_field(gm, rvas::GAME_MANAGER_PLAYER_OFFSET);
-        is_unity_object_alive(player).then_some(player)
     }
 }
 
 pub(super) unsafe fn get_hd_camera_data(
     module_base: usize,
-    gm: *mut Il2CppObject,
+    gm: GameManager<'_>,
 ) -> Option<*mut Il2CppObject> {
     unsafe {
-        let player = get_local_player(gm)?;
+        let player = gm.local_player()?.as_raw();
         let cam_ctrl: *mut Il2CppObject =
             read_field(player, rvas::PLAYER_MANAGER_CAMERA_CONTROLLER_OFFSET);
         if !is_unity_object_alive(cam_ctrl) {
@@ -195,46 +146,31 @@ pub(super) unsafe fn is_dlss_detected(module_base: usize) -> bool {
 }
 
 pub(super) unsafe fn component_world_position(
-    module_base: usize,
+    game: &MainThread,
     component: *mut Il2CppObject,
 ) -> Option<[f32; 3]> {
-    unsafe {
-        if !is_unity_object_alive(component) {
-            return None;
-        }
-        let get_tf: FnGetTransform = core::mem::transmute(
-            (module_base + rvas::COMPONENT_GET_TRANSFORM.method.rva) as *const c_void,
-        );
-        let tf = get_tf(component, core::ptr::null());
-        if !is_unity_object_alive(tf) {
-            return None;
-        }
-        let get_pos: FnGetPosition = core::mem::transmute(
-            (module_base + rvas::TRANSFORM_GET_POSITION.method.rva) as *const c_void,
-        );
-        let v = get_pos(tf, core::ptr::null());
-        (v.x.is_finite() && v.y.is_finite() && v.z.is_finite()).then_some([v.x, v.y, v.z])
+    if !unsafe { is_unity_object_alive(component) } {
+        return None;
     }
+    let comp = unsafe { Component::from_raw(component, game) };
+    let v = comp.transform()?.position()?;
+    (v.x.is_finite() && v.y.is_finite() && v.z.is_finite()).then_some([v.x, v.y, v.z])
 }
 
 pub(super) unsafe fn active_camera_world_position(
+    game: &MainThread,
     module_base: usize,
-    gm: *mut Il2CppObject,
+    gm: GameManager<'_>,
 ) -> Option<[f32; 3]> {
     unsafe {
         if let Some(hd_cam) = get_hd_camera_data(module_base, gm)
-            && let Some(pos) = component_world_position(module_base, hd_cam)
+            && let Some(pos) = component_world_position(game, hd_cam)
         {
             return Some(pos);
         }
-        let get_main: FnGetMainCamera =
-            core::mem::transmute((module_base + rvas::CAMERA_GET_MAIN.method.rva) as *const c_void);
-        let main_cam = get_main(core::ptr::null());
-        if is_unity_object_alive(main_cam) {
-            return component_world_position(module_base, main_cam);
-        }
-        None
     }
+    let v = game.main_camera()?.transform()?.position()?;
+    (v.x.is_finite() && v.y.is_finite() && v.z.is_finite()).then_some([v.x, v.y, v.z])
 }
 
 unsafe fn ensure_frame_settings_saved(cam: *mut Il2CppObject, st: &mut MainThreadRenderState) {
@@ -261,7 +197,7 @@ unsafe fn ensure_frame_settings_saved(cam: *mut Il2CppObject, st: &mut MainThrea
 
 pub(super) unsafe fn inspect_camera(
     module_base: usize,
-    gm: *mut Il2CppObject,
+    gm: GameManager<'_>,
     st: &mut MainThreadRenderState,
 ) {
     unsafe {
@@ -274,8 +210,9 @@ pub(super) unsafe fn inspect_camera(
             st.snapshot.dlss_pipeline_enabled = false;
         }
 
-        if let Some(player) = get_local_player(gm) {
-            let opt_npcs: u8 = read_field(player, rvas::PLAYER_MANAGER_OPTIMIZE_NPCS_OFFSET);
+        if let Some(player) = gm.local_player() {
+            let opt_npcs: u8 =
+                read_field(player.as_raw(), rvas::PLAYER_MANAGER_OPTIMIZE_NPCS_OFFSET);
             st.snapshot.optimize_npcs_active = opt_npcs != 0;
         } else {
             st.snapshot.optimize_npcs_active = false;
@@ -341,13 +278,14 @@ unsafe fn write_frame_setting_bit(
 }
 
 pub(super) unsafe fn set_frame_setting(
+    game: &MainThread,
     module_base: usize,
     st: &mut MainThreadRenderState,
     field: FrameSettingKind,
     enabled: bool,
 ) {
     unsafe {
-        let Some(gm) = get_game_manager(module_base) else {
+        let Some(gm) = game.game_manager() else {
             st.snapshot.last_action = "GameManager.Instance not available".to_string();
             return;
         };
@@ -367,12 +305,13 @@ pub(super) unsafe fn set_frame_setting(
 }
 
 pub(super) unsafe fn apply_frame_settings_state(
+    game: &MainThread,
     module_base: usize,
     st: &mut MainThreadRenderState,
     desired: FrameSettingsState,
 ) {
     unsafe {
-        let Some(gm) = get_game_manager(module_base) else {
+        let Some(gm) = game.game_manager() else {
             return;
         };
         let Some(cam) = get_hd_camera_data(module_base, gm) else {
@@ -389,11 +328,12 @@ pub(super) unsafe fn apply_frame_settings_state(
 }
 
 pub(super) unsafe fn restore_frame_settings_vanilla(
+    game: &MainThread,
     module_base: usize,
     st: &mut MainThreadRenderState,
 ) {
     unsafe {
-        let Some(gm) = get_game_manager(module_base) else {
+        let Some(gm) = game.game_manager() else {
             return;
         };
         let Some(cam) = get_hd_camera_data(module_base, gm) else {
@@ -418,11 +358,12 @@ pub(super) unsafe fn restore_frame_settings_vanilla(
             st.snapshot.frame_settings = FrameSettingsState::all_vanilla_on();
             return;
         }
-        apply_frame_settings_state(module_base, st, FrameSettingsState::all_vanilla_on());
+        apply_frame_settings_state(game, module_base, st, FrameSettingsState::all_vanilla_on());
     }
 }
 
 pub(super) unsafe fn set_dlss_mode(
+    game: &MainThread,
     module_base: usize,
     st: &mut MainThreadRenderState,
     mode: DlssMode,
@@ -442,7 +383,7 @@ pub(super) unsafe fn set_dlss_mode(
             return;
         }
 
-        let Some(gm) = get_game_manager(module_base) else {
+        let Some(gm) = game.game_manager() else {
             if !is_auto {
                 st.snapshot.last_action = "GameManager.Instance not available".to_string();
             }
@@ -575,26 +516,27 @@ pub(super) unsafe fn set_dlss_mode(
 }
 
 pub(super) unsafe fn apply_optimize_npcs(
-    module_base: usize,
+    game: &MainThread,
     st: &mut MainThreadRenderState,
     enabled: bool,
     silent: bool,
 ) {
     unsafe {
-        let Some(gm) = get_game_manager(module_base) else {
+        let Some(gm) = game.game_manager() else {
             return;
         };
-        let Some(player) = get_local_player(gm) else {
+        let Some(player) = gm.local_player() else {
             return;
         };
-        let player_addr = player as usize;
+        let player_raw = player.as_raw();
+        let player_addr = player_raw as usize;
         if st
             .saved_optimize_npcs
             .is_none_or(|s| s.player_ptr != player_addr)
         {
             st.saved_optimize_npcs = Some(SavedOptimizeNpcsState {
                 player_ptr: player_addr,
-                original_value: read_field(player, rvas::PLAYER_MANAGER_OPTIMIZE_NPCS_OFFSET),
+                original_value: read_field(player_raw, rvas::PLAYER_MANAGER_OPTIMIZE_NPCS_OFFSET),
             });
         }
         let val = if enabled {
@@ -605,7 +547,7 @@ pub(super) unsafe fn apply_optimize_npcs(
                 .map(|s| s.original_value)
                 .unwrap_or(0u8)
         };
-        write_value_field(player, rvas::PLAYER_MANAGER_OPTIMIZE_NPCS_OFFSET, val);
+        write_value_field(player_raw, rvas::PLAYER_MANAGER_OPTIMIZE_NPCS_OFFSET, val);
         st.snapshot.optimize_npcs_active = val != 0;
         if !silent {
             st.snapshot.last_action = format!("PlayerManager.optimizeNpcs = {}", val != 0);

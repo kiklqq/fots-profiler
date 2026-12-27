@@ -1,17 +1,20 @@
-//! Boehm Incremental GC telemetry and safe runtime tuning via `GameAssembly.dll` PE exports.
+//! Boehm Incremental GC telemetry and safe runtime tuning backed by [`fots_modloader_sdk::game::perf::BoehmGc`].
 //!
-//! Resolves the seven verified non-ICF `il2cpp_gc_*` exports dynamically via `GetProcAddress`
-//! (`OnceLock`, graceful fallback if any symbol is absent). Defaults remain non-invasive
-//! (`Auto`, `3.0 ms` time slice) until the user adjusts controls in `Profiler -> Optimizer`.
+//! Defaults remain non-invasive (`Auto`, `3.0 ms` time slice) until the user adjusts controls
+//! in `Profiler -> Optimizer`.
+
+#![forbid(unsafe_code)]
 
 use crate::optimizations;
-use fots_modloader_il2cpp::Il2CppApi;
+use fots_modloader_sdk::game::MainThread;
+use fots_modloader_sdk::game::perf::BoehmGc;
 use fots_modloader_sdk::log;
-use std::ffi::CStr;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicI32, AtomicI64, AtomicU64, Ordering};
-use windows_sys::Win32::Foundation::HMODULE;
-use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+
+pub use fots_modloader_sdk::game::perf::{GcMode, GcTelemetry};
+
+/// All supported Boehm GC scheduling modes shown in the Optimizer UI.
+pub const GC_MODES: [GcMode; 2] = [GcMode::Auto, GcMode::Manual];
 
 /// Default Boehm incremental GC time slice (matches Unity game default).
 pub const DEFAULT_GC_TIME_SLICE_MS: f32 = 3.0;
@@ -28,162 +31,16 @@ pub const MANUAL_GC_SLACK_FRAME_MS: f32 = 12.0;
 /// Heap growth cap (`32 MiB`) forcing a `Manual` GC slice even on busy frames so memory cannot balloon.
 pub const MANUAL_GC_HEAP_GROWTH_BYTES: i64 = 32 * 1024 * 1024;
 
-/// Supported runtime Boehm GC scheduling modes (`il2cpp_gc_set_mode`).
-///
-/// Mode `0` (Disabled) is intentionally omitted to prevent unbounded OOM heap growth.
-#[derive(Debug, Copy, Clone, PartialEq, Eq, Default)]
-#[repr(i32)]
-pub enum GcMode {
-    /// Unity/Boehm automatic incremental collection (`il2cpp_gc_set_mode(1)`).
-    #[default]
-    Auto = 1,
-    /// Manual incremental slicing driven on slack frames or +32 MiB growth (`il2cpp_gc_set_mode(2)`).
-    Manual = 2,
-}
-
-impl GcMode {
-    pub const ALL: [GcMode; 2] = [GcMode::Auto, GcMode::Manual];
-
-    #[inline]
-    pub const fn as_il2cpp_mode(self) -> i32 {
-        self as i32
-    }
-
-    #[inline]
-    pub const fn from_raw(raw: i32) -> Self {
-        match raw {
-            2 => Self::Manual,
-            _ => Self::Auto,
-        }
-    }
-
-    #[inline]
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Auto => "Auto",
-            Self::Manual => "Manual",
-        }
-    }
-}
-
-/// Snapshot of live Boehm GC configuration and heap occupancy sampled from `GameAssembly.dll`.
-#[derive(Debug, Default, Copy, Clone, PartialEq, Eq)]
-pub struct GcTelemetry {
-    pub incremental: bool,
-    pub time_slice_ns: i64,
-    pub used_bytes: i64,
-    pub heap_bytes: i64,
-    pub mode: GcMode,
-}
-
-impl GcTelemetry {
-    /// Live managed heap usage in MiB.
-    #[inline]
-    pub fn used_mib(&self) -> f64 {
-        (self.used_bytes.max(0) as f64) / (1024.0 * 1024.0)
-    }
-
-    /// Reserved Boehm GC heap size in MiB.
-    #[inline]
-    pub fn heap_mib(&self) -> f64 {
-        (self.heap_bytes.max(0) as f64) / (1024.0 * 1024.0)
-    }
-
-    /// Configured incremental GC time slice in milliseconds.
-    #[inline]
-    pub fn time_slice_ms(&self) -> f64 {
-        (self.time_slice_ns.max(0) as f64) * 1e-6
-    }
-}
-
-type FnGcIsIncremental = unsafe extern "C" fn() -> u8;
-type FnGcGetMaxTimeSliceNs = unsafe extern "C" fn() -> i64;
-type FnGcSetMaxTimeSliceNs = unsafe extern "C" fn(ns: i64);
-type FnGcSetMode = unsafe extern "C" fn(mode: i32);
-type FnGcCollectALittle = unsafe extern "C" fn();
-type FnGcGetUsedSize = unsafe extern "C" fn() -> i64;
-type FnGcGetHeapSize = unsafe extern "C" fn() -> i64;
-
-struct GcExports {
-    is_incremental: Option<FnGcIsIncremental>,
-    get_max_time_slice_ns: Option<FnGcGetMaxTimeSliceNs>,
-    set_max_time_slice_ns: Option<FnGcSetMaxTimeSliceNs>,
-    set_mode: Option<FnGcSetMode>,
-    collect_a_little: Option<FnGcCollectALittle>,
-    get_used_size: Option<FnGcGetUsedSize>,
-    get_heap_size: Option<FnGcGetHeapSize>,
-}
-
-impl GcExports {
-    fn has_any_telemetry(&self) -> bool {
-        self.is_incremental.is_some()
-            || self.get_max_time_slice_ns.is_some()
-            || self.get_used_size.is_some()
-            || self.get_heap_size.is_some()
-    }
-}
-
-static GC_EXPORTS: OnceLock<GcExports> = OnceLock::new();
 static CURRENT_GC_MODE: AtomicI32 = AtomicI32::new(GcMode::Auto as i32);
 static APPLIED_GC_MODE: AtomicI32 = AtomicI32::new(GcMode::Auto as i32);
 static APPLIED_GC_SLICE_NS: AtomicI64 = AtomicI64::new(DEFAULT_GC_TIME_SLICE_NS);
 static LAST_SLICE_USED_BYTES: AtomicI64 = AtomicI64::new(0);
 static MANUAL_GC_SLICES_RUN: AtomicU64 = AtomicU64::new(0);
 
-unsafe fn resolve_export<T: Copy>(module: HMODULE, name: &CStr) -> Option<T> {
-    unsafe {
-        let proc = GetProcAddress(module, name.as_ptr().cast())?;
-        Some(core::mem::transmute_copy(&proc))
-    }
-}
-
-unsafe fn resolve_exports_from_module(module: HMODULE) -> GcExports {
-    unsafe {
-        GcExports {
-            is_incremental: resolve_export(module, c"il2cpp_gc_is_incremental"),
-            get_max_time_slice_ns: resolve_export(module, c"il2cpp_gc_get_max_time_slice_ns"),
-            set_max_time_slice_ns: resolve_export(module, c"il2cpp_gc_set_max_time_slice_ns"),
-            set_mode: resolve_export(module, c"il2cpp_gc_set_mode"),
-            collect_a_little: resolve_export(module, c"il2cpp_gc_collect_a_little"),
-            get_used_size: resolve_export(module, c"il2cpp_gc_get_used_size"),
-            get_heap_size: resolve_export(module, c"il2cpp_gc_get_heap_size"),
-        }
-    }
-}
-
-/// Eagerly bind the `il2cpp_gc_*` export table from an already-known `GameAssembly.dll` base.
-pub fn init_from_module_base(module_base: usize) {
-    if module_base == 0 {
-        return;
-    }
-    let _ =
-        GC_EXPORTS.get_or_init(|| unsafe { resolve_exports_from_module(module_base as HMODULE) });
-}
-
-fn exports() -> Option<&'static GcExports> {
-    if let Some(exp) = GC_EXPORTS.get() {
-        return Some(exp);
-    }
-    let module = if let Some(api) = Il2CppApi::get() {
-        api.module_base as HMODULE
-    } else {
-        unsafe { GetModuleHandleA(c"GameAssembly.dll".as_ptr().cast()) }
-    };
-    if module.is_null() {
-        return None;
-    }
-    Some(GC_EXPORTS.get_or_init(|| unsafe { resolve_exports_from_module(module) }))
-}
-
 /// Convert a requested time slice in milliseconds to nanoseconds, clamping to `1.0..=10.0 ms`.
 #[inline]
 pub fn ms_to_clamped_time_slice_ns(ms: f32) -> i64 {
-    let safe_ms = if ms.is_finite() {
-        ms.clamp(MIN_GC_TIME_SLICE_MS, MAX_GC_TIME_SLICE_MS)
-    } else {
-        DEFAULT_GC_TIME_SLICE_MS
-    };
-    ((safe_ms as f64) * 1_000_000.0).round() as i64
+    BoehmGc::clamp_time_slice_ns(ms)
 }
 
 /// Decide whether `Manual` mode should invoke `il2cpp_gc_collect_a_little()` on the current frame.
@@ -207,37 +64,15 @@ pub fn should_run_manual_gc_slice(
 }
 
 /// Sample live Boehm GC telemetry from `GameAssembly.dll`, returning `None` if unavailable.
-pub fn sample_gc_telemetry() -> Option<GcTelemetry> {
-    let exp = exports()?;
-    if !exp.has_any_telemetry() {
-        return None;
-    }
-    let incremental = exp
-        .is_incremental
-        .map(|f| unsafe { f() != 0 })
-        .unwrap_or(false);
-    let time_slice_ns = exp
-        .get_max_time_slice_ns
-        .map(|f| unsafe { f() })
-        .unwrap_or(0);
-    let used_bytes = exp.get_used_size.map(|f| unsafe { f() }).unwrap_or(0);
-    let heap_bytes = exp.get_heap_size.map(|f| unsafe { f() }).unwrap_or(0);
-    let mode = GcMode::from_raw(CURRENT_GC_MODE.load(Ordering::Relaxed));
-
-    Some(GcTelemetry {
-        incremental,
-        time_slice_ns,
-        used_bytes,
-        heap_bytes,
-        mode,
-    })
+pub fn sample_gc_telemetry(game: &MainThread) -> Option<GcTelemetry> {
+    BoehmGc::sample(game)
 }
 
 /// Update Boehm incremental GC max time slice (clamped to `1.0..=10.0 ms`).
 ///
 /// Logs a warning if `ms < 1.0`, since sub-millisecond slices risk tripping Boehm's
-/// `GC_max_retries = 1` stop-the-world fallback. Must be called on the Unity main thread.
-pub fn set_gc_time_slice_ms(ms: f32) {
+/// `GC_max_retries = 1` stop-the-world fallback.
+pub fn set_gc_time_slice_ms(game: &MainThread, ms: f32) {
     if !ms.is_finite() || ms < MIN_GC_TIME_SLICE_MS {
         log::log_warn(
             "profiler-gc",
@@ -247,10 +82,7 @@ pub fn set_gc_time_slice_ms(ms: f32) {
         );
     }
     let ns = ms_to_clamped_time_slice_ns(ms);
-    if let Some(exp) = exports()
-        && let Some(set_fn) = exp.set_max_time_slice_ns
-    {
-        unsafe { set_fn(ns) };
+    if BoehmGc::set_time_slice_ms(game, ms) {
         APPLIED_GC_SLICE_NS.store(ns, Ordering::Relaxed);
         log::log_info(
             "profiler-gc",
@@ -263,17 +95,12 @@ pub fn set_gc_time_slice_ms(ms: f32) {
 }
 
 /// Switch Boehm GC scheduling mode between `Auto` (1) and `Manual` (2).
-///
-/// Must be called on the Unity main thread.
-pub fn set_gc_mode(mode: GcMode) {
+pub fn set_gc_mode(game: &MainThread, mode: GcMode) {
     CURRENT_GC_MODE.store(mode.as_il2cpp_mode(), Ordering::Relaxed);
-    if let Some(exp) = exports()
-        && let Some(set_fn) = exp.set_mode
-    {
-        unsafe { set_fn(mode.as_il2cpp_mode()) };
+    if BoehmGc::set_mode(game, mode) {
         APPLIED_GC_MODE.store(mode.as_il2cpp_mode(), Ordering::Relaxed);
         if mode == GcMode::Manual {
-            let used = exp.get_used_size.map(|f| unsafe { f() }).unwrap_or(0);
+            let used = BoehmGc::sample(game).map_or(0, |t| t.used_bytes);
             LAST_SLICE_USED_BYTES.store(used.max(0), Ordering::Relaxed);
         }
         log::log_info(
@@ -286,20 +113,14 @@ pub fn set_gc_mode(mode: GcMode) {
 /// Execute an incremental `il2cpp_gc_collect_a_little()` step when in `Manual` mode and either
 /// the frame has slack (`frame_ms < 12.0 ms`) or managed usage grew by > `32 MiB` since the last slice.
 ///
-/// Returns `true` if a manual GC slice was invoked. Must be called on the Unity main thread.
-pub fn tick_manual_gc(frame_ms: f32) -> bool {
+/// Returns `true` if a manual GC slice was invoked.
+pub fn tick_manual_gc(game: &MainThread, frame_ms: f32) -> bool {
     let mode = GcMode::from_raw(CURRENT_GC_MODE.load(Ordering::Relaxed));
     if mode != GcMode::Manual {
         return false;
     }
-    let Some(exp) = exports() else {
-        return false;
-    };
-    let Some(collect_fn) = exp.collect_a_little else {
-        return false;
-    };
 
-    let used_bytes = exp.get_used_size.map(|f| unsafe { f() }).unwrap_or(0);
+    let used_bytes = BoehmGc::sample(game).map_or(0, |t| t.used_bytes);
     let mut last_used = LAST_SLICE_USED_BYTES.load(Ordering::Relaxed);
     if last_used == 0 && used_bytes > 0 {
         LAST_SLICE_USED_BYTES.store(used_bytes, Ordering::Relaxed);
@@ -310,11 +131,10 @@ pub fn tick_manual_gc(frame_ms: f32) -> bool {
         return false;
     }
 
-    unsafe { collect_fn() };
-    let after_used = exp
-        .get_used_size
-        .map(|f| unsafe { f() })
-        .unwrap_or(used_bytes);
+    if !BoehmGc::collect_a_little(game) {
+        return false;
+    }
+    let after_used = BoehmGc::sample(game).map_or(used_bytes, |t| t.used_bytes);
     LAST_SLICE_USED_BYTES.store(after_used.max(0), Ordering::Relaxed);
     MANUAL_GC_SLICES_RUN.fetch_add(1, Ordering::Relaxed);
     true
@@ -324,23 +144,21 @@ pub fn tick_manual_gc(frame_ms: f32) -> bool {
 /// run manual slack-frame GC when enabled, and sample live [`GcTelemetry`].
 ///
 /// Remains completely non-invasive until the user changes GC mode or time slice from defaults.
-pub fn sync_from_config_on_main_thread(module_base: usize, frame_ms: f32) -> Option<GcTelemetry> {
-    init_from_module_base(module_base);
-
+pub fn sync_from_config_on_main_thread(game: &MainThread, frame_ms: f32) -> Option<GcTelemetry> {
     let cfg = optimizations::config();
     let desired_mode = cfg.gc_mode();
     if APPLIED_GC_MODE.load(Ordering::Relaxed) != desired_mode.as_il2cpp_mode() {
-        set_gc_mode(desired_mode);
+        set_gc_mode(game, desired_mode);
     }
 
     let desired_slice_ms = cfg.gc_time_slice_ms();
     let desired_slice_ns = ms_to_clamped_time_slice_ns(desired_slice_ms);
     if APPLIED_GC_SLICE_NS.load(Ordering::Relaxed) != desired_slice_ns {
-        set_gc_time_slice_ms(desired_slice_ms);
+        set_gc_time_slice_ms(game, desired_slice_ms);
     }
 
-    let _ = tick_manual_gc(frame_ms);
-    sample_gc_telemetry()
+    let _ = tick_manual_gc(game, frame_ms);
+    sample_gc_telemetry(game)
 }
 
 /// Format the compact 1-line Overview GC Heap readout shared by plugin and standalone UIs.
@@ -366,11 +184,8 @@ pub fn format_overview_line(
     }
 }
 
-/// Reset runtime GC tracking state during plugin shutdown (restoring `Auto` if `Manual` was active).
+/// Reset runtime GC tracking state during plugin shutdown.
 pub fn reset_runtime_state() {
-    if GcMode::from_raw(APPLIED_GC_MODE.load(Ordering::Relaxed)) == GcMode::Manual {
-        set_gc_mode(GcMode::Auto);
-    }
     CURRENT_GC_MODE.store(GcMode::Auto as i32, Ordering::Relaxed);
     APPLIED_GC_MODE.store(GcMode::Auto as i32, Ordering::Relaxed);
     APPLIED_GC_SLICE_NS.store(DEFAULT_GC_TIME_SLICE_NS, Ordering::Relaxed);
@@ -475,10 +290,32 @@ mod tests {
     }
 
     #[test]
-    fn absent_game_assembly_returns_none_and_does_not_panic() {
-        assert!(sample_gc_telemetry().is_none());
-        assert!(!tick_manual_gc(5.0));
-        set_gc_time_slice_ms(0.5);
-        set_gc_mode(GcMode::Auto);
+    fn overview_line_and_runtime_reset_cover_telemetry_and_fallback() {
+        let manual = GcTelemetry {
+            incremental: false,
+            time_slice_ns: 2_000_000,
+            used_bytes: 128 * 1024 * 1024,
+            heap_bytes: 256 * 1024 * 1024,
+            mode: GcMode::Manual,
+        };
+        let line = format_overview_line(Some(manual), 0.0, 4);
+        assert!(line.contains("128.0 / 256.0 MiB"));
+        assert!(line.contains("Incremental: OFF (2.0 ms, Manual)"));
+        assert!(line.contains("Gen0: 4"));
+
+        let fallback = format_overview_line(None, 99.5, 7);
+        assert!(fallback.contains("99.5 MiB / n/a"));
+        assert!(fallback.contains("Gen0: 7"));
+
+        CURRENT_GC_MODE.store(GcMode::Manual as i32, Ordering::Relaxed);
+        APPLIED_GC_MODE.store(GcMode::Manual as i32, Ordering::Relaxed);
+        APPLIED_GC_SLICE_NS.store(5_000_000, Ordering::Relaxed);
+        reset_runtime_state();
+        assert_eq!(CURRENT_GC_MODE.load(Ordering::Relaxed), GcMode::Auto as i32);
+        assert_eq!(APPLIED_GC_MODE.load(Ordering::Relaxed), GcMode::Auto as i32);
+        assert_eq!(
+            APPLIED_GC_SLICE_NS.load(Ordering::Relaxed),
+            DEFAULT_GC_TIME_SLICE_NS
+        );
     }
 }

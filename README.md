@@ -1,34 +1,32 @@
 # fots-profiler
 
-Live performance profiler, telemetry overlay, and runtime optimizer plugin (`profiler.dll`) for **Flight of the Swallow**, built on [`fots-modloader`](https://github.com/kiklqq/fots-modloader).
+Performance booster, **NVIDIA DLSS unlocker**, and live FPS monitor for **Flight of the Swallow**.
 
-> **Status:** Experimental prototype / proof of concept — not a production-grade project. Expect rough edges, bugs, and breaking changes.
->
-> **Compatibility:** Tested on **Flight of the Swallow v0.23**; no guarantee of compatibility with other game versions.
->
-> *Unofficial project — not affiliated with, endorsed by, or associated with the original creator of Flight of the Swallow.*
+> **Compatibility:** Tested on **Flight of the Swallow v0.23** (Windows). No guarantee of compatibility with other game versions.
 
-## Installation
+## Install
 
-1. Install [`fots-modloader`](https://github.com/kiklqq/fots-modloader) ([Download latest](https://github.com/kiklqq/fots-modloader/releases/latest)) (`FotS_Modded.exe` + `modloader.dll`) in your game root.
-2. Download `profiler.dll` from the **[Latest Release](https://github.com/kiklqq/fots-profiler/releases/latest)** and copy it into `<GameRoot>/Mods/profiler.dll`.
-3. Launch `FotS_Modded.exe` and press **`F9`** to open the **Profiler** tab.
+1. Install **[`fots-modloader`](https://github.com/kiklqq/fots-modloader)** ([Download latest](https://github.com/kiklqq/fots-modloader/releases/latest)) (`FotS_Modded.exe` and `modloader.dll`) into your game folder.
+2. Download `profiler.dll` from the **[Latest Release](https://github.com/kiklqq/fots-profiler/releases/latest)** and place it in `<GameFolder>/Mods/profiler.dll`.
+3. Launch **`FotS_Modded.exe`** and press **`F9`** to open the **Profiler** tab.
 
-## Features & How It Works
+## Features
 
-- **NVIDIA DLSS Unlock (HDRP):** Unlocks native HDRP **NVIDIA DLSS** at runtime on RTX GPUs (using the game's bundled `nvngx_dlss.dll` / `NVUnityPlugin.dll`) by configuring `HDRenderPipelineAsset` dynamic resolution and `HDAdditionalCameraData`, with live **`Off` / `Quality` / `Balanced` / `Performance`** switching, `DLSSDetected` / `cameraCanRenderDLSS` telemetry, and automatic activation in the 1-click optimization presets (`Quality` & `Balanced` → DLSS Quality, `Performance` → DLSS Performance).
-- **Frame-pacing & engine telemetry:** Samples 256-frame rolling FPS / 1% lows / p50 / p95 / max frame times, Release `Unity.Profiling.ProfilerRecorder` counters, `GC.CollectionCount(0)` spike tracking, and 11 QPC method probes over verified non-ICF `GameAssembly.dll` RVAs (leaving `Character::LateUpdate` unhooked for zero conflict with `fots-multiplayer`).
-- **Live runtime optimizations & FPS fix:** 1-click `Quality` / `Balanced` / `Performance` presets, HDRP Smart Shadows & light inspector, SECTR culling helpers, Auto Offscreen Skinning, 11 toggleable HDRP `FrameSettings` effects, `DetectOperables` throttling, incremental GC tuning, background asset prefetch inside the `F9` overlay **Profiler** tab, and an automatic fix for the vanilla Main-Menu 30 FPS cap persisting after reloading a level.
-- **Markdown benchmark snapshots:** Saves formatted before/after delta reports directly to `Mods/data/profiler/perf-snapshot.md` for reproducible performance comparisons.
+- **NVIDIA DLSS Unlock (RTX GPUs):** Enables native in-game **NVIDIA DLSS** with live **`Off` / `Quality` / `Balanced` / `Performance`** switching — also enabled automatically by the 1-click optimization presets (`Quality` & `Balanced` use DLSS Quality; `Performance` uses DLSS Performance).
+- **1-Click Performance Presets & Tweaks:** Instant **`Quality`**, **`Balanced`**, and **`Performance`** profiles, plus individual toggles for Smart Shadows, lights, post-processing/render effects, offscreen character optimization, and smoother garbage collection.
+- **Main-Menu 30 FPS Bug Fix:** Automatically fixes the vanilla bug where returning to the Main Menu and loading back into a save leaves the game stuck at 30 FPS.
+- **Live FPS & Stutter Monitor:** Real-time FPS, 1% lows, frame-time graph, GC spike tracking, subsystem timing breakdown, and 1-click Markdown benchmark reports saved to `Mods/data/profiler/perf-snapshot.md`.
+- **Multiplayer-safe:** Works cleanly alongside `fots-multiplayer` with zero hook conflicts.
 
 ## Building from Source
 
+Requires Rust (stable, `x86_64-pc-windows-msvc`):
+
 ```powershell
 cargo build --release
+# Output: target/release/profiler.dll
 ```
 
-Output DLL: `target/release/profiler.dll`.
+---
 
-## License
-
-MIT — Copyright (c) 2026 kiklqq.
+*Unofficial project — not affiliated with, endorsed by, or associated with the original creator of Flight of the Swallow.*

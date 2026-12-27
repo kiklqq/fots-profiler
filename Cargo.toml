@@ -12,20 +12,9 @@ name = "profiler"
 crate-type = ["cdylib"]
 
 [dependencies]
-fots-modloader-abi = { git = "https://github.com/kiklqq/fots-modloader" }
-fots-modloader-sdk = { git = "https://github.com/kiklqq/fots-modloader" }
-fots-modloader-il2cpp = { git = "https://github.com/kiklqq/fots-modloader" }
-windows-sys = { version = "0.59", features = [
-    "Win32_Foundation",
-    "Win32_Security",
-    "Win32_System_Diagnostics_Debug",
-    "Win32_System_Diagnostics_ToolHelp",
-    "Win32_System_Kernel",
-    "Win32_System_LibraryLoader",
-    "Win32_System_Memory",
-    "Win32_System_Performance",
-    "Win32_System_SystemServices",
-    "Win32_System_Threading",
-    "Win32_UI_Input_KeyboardAndMouse",
-    "Win32_UI_WindowsAndMessaging",
-] }
+fots-modloader-sdk = { git = "https://github.com/kiklqq/fots-modloader", rev = "0a8d619dd242b1465a9d93849d29c39f8ff1a482" }
+fots-modloader-il2cpp = { git = "https://github.com/kiklqq/fots-modloader", rev = "0a8d619dd242b1465a9d93849d29c39f8ff1a482" }
+windows-sys = { version = "0.59", features = ["Win32_System_Performance"] }
+
+[dev-dependencies]
+fots-modloader-abi = { git = "https://github.com/kiklqq/fots-modloader", rev = "0a8d619dd242b1465a9d93849d29c39f8ff1a482" }

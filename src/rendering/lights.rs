@@ -3,8 +3,8 @@
 
 use super::MainThreadRenderState;
 use super::camera::{
-    active_camera_world_position, component_world_position, get_game_manager, get_hd_camera_data,
-    inspect_camera, is_unity_object_alive,
+    active_camera_world_position, component_world_position, get_hd_camera_data, inspect_camera,
+    is_unity_object_alive,
 };
 use super::sectr::{apply_sectr_cull_shadows, inspect_sectr_cameras};
 use super::types::{
@@ -15,6 +15,8 @@ use crate::optimizations;
 use crate::rvas;
 use core::ffi::c_void;
 use fots_modloader_il2cpp::{Il2CppObject, MethodInfo};
+use fots_modloader_sdk::game::MainThread;
+use fots_modloader_sdk::game::proto::GameManager;
 use fots_modloader_sdk::il2cpp::{Il2CppArray, read_field, write_value_field};
 use fots_modloader_sdk::log;
 use std::collections::HashSet;
@@ -119,10 +121,11 @@ pub(super) fn compute_capped_fade(orig: f32, cap_m: f32) -> f32 {
 
 pub(super) unsafe fn read_world_signature(
     module_base: usize,
-    gm: *mut Il2CppObject,
+    gm: GameManager<'_>,
 ) -> Option<WorldApplySignature> {
     unsafe {
-        let lights_ptr: *mut Il2CppObject = read_field(gm, rvas::GAME_MANAGER_LIGHTS_OFFSET);
+        let gm_raw = gm.as_raw();
+        let lights_ptr: *mut Il2CppObject = read_field(gm_raw, rvas::GAME_MANAGER_LIGHTS_OFFSET);
         let arr = Il2CppArray::<*mut Il2CppObject>::from_raw(lights_ptr)?;
         let mut alive_lights = 0usize;
         for &entry in arr.as_slice() {
@@ -137,7 +140,7 @@ pub(super) unsafe fn read_world_signature(
         }
         let camera_ptr = get_hd_camera_data(module_base, gm).map_or(0, |c| c as usize);
         Some(WorldApplySignature {
-            gm_ptr: gm as usize,
+            gm_ptr: gm_raw as usize,
             lights_ptr: lights_ptr as usize,
             alive_lights,
             camera_ptr,
@@ -145,12 +148,13 @@ pub(super) unsafe fn read_world_signature(
     }
 }
 
-unsafe fn for_each_ship_light<F>(gm: *mut Il2CppObject, mut f: F)
+unsafe fn for_each_ship_light<F>(gm: GameManager<'_>, mut f: F)
 where
     F: FnMut(*mut Il2CppObject, *mut Il2CppObject),
 {
     unsafe {
-        let lights_ptr: *mut Il2CppObject = read_field(gm, rvas::GAME_MANAGER_LIGHTS_OFFSET);
+        let lights_ptr: *mut Il2CppObject =
+            read_field(gm.as_raw(), rvas::GAME_MANAGER_LIGHTS_OFFSET);
         let Some(arr) = Il2CppArray::<*mut Il2CppObject>::from_raw(lights_ptr) else {
             return;
         };
@@ -194,9 +198,13 @@ unsafe fn ensure_light_saved(
     }
 }
 
-pub(super) unsafe fn refresh_inspector(module_base: usize, st: &mut MainThreadRenderState) {
+pub(super) unsafe fn refresh_inspector(
+    game: &MainThread,
+    module_base: usize,
+    st: &mut MainThreadRenderState,
+) {
     unsafe {
-        let Some(gm) = get_game_manager(module_base) else {
+        let Some(gm) = game.game_manager() else {
             st.snapshot.lights = LightInspectorStats::default();
             st.snapshot.camera_found = false;
             return;
@@ -234,13 +242,14 @@ pub(super) unsafe fn refresh_inspector(module_base: usize, st: &mut MainThreadRe
 /// shadow lights around the active camera in `EveryFrame (0)`, applies ship light fade &
 /// volumetric culling on non-nearest lights, and applies `SECTR_CullingCamera.CullShadows = 0`.
 pub(super) unsafe fn apply_smart_shadows(
+    game: &MainThread,
     module_base: usize,
     st: &mut MainThreadRenderState,
     now_sec: f64,
     is_auto: bool,
 ) {
     unsafe {
-        let Some(gm) = get_game_manager(module_base) else {
+        let Some(gm) = game.game_manager() else {
             if !is_auto {
                 st.snapshot.last_action = "GameManager.Instance not available".to_string();
             }
@@ -285,10 +294,10 @@ pub(super) unsafe fn apply_smart_shadows(
         let fade_cap = cfg.light_fade_distance();
 
         let dynamic_ids: HashSet<usize> = if nearest_n > 0 {
-            if let Some(cam_pos) = active_camera_world_position(module_base, gm) {
+            if let Some(cam_pos) = active_camera_world_position(game, module_base, gm) {
                 let mut candidates = Vec::new();
                 for &(sd, hd, casts_shadows) in &all_lights {
-                    if casts_shadows && let Some(pos) = component_world_position(module_base, sd) {
+                    if casts_shadows && let Some(pos) = component_world_position(game, sd) {
                         candidates.push(LightCandidate {
                             id: hd as usize,
                             pos,
@@ -348,7 +357,7 @@ pub(super) unsafe fn apply_smart_shadows(
             apply_sectr_cull_shadows(module_base, st, true, true);
         }
 
-        refresh_inspector(module_base, st);
+        refresh_inspector(game, module_base, st);
 
         let prefix = if is_auto { "Auto " } else { "" };
         st.snapshot.last_action = format!(
@@ -360,12 +369,13 @@ pub(super) unsafe fn apply_smart_shadows(
 
 /// Apply or restore non-nearest ship light fade & volumetric culling immediately.
 pub(super) unsafe fn apply_light_fade_now(
+    game: &MainThread,
     module_base: usize,
     st: &mut MainThreadRenderState,
     fade_cap: f32,
 ) {
     unsafe {
-        let Some(gm) = get_game_manager(module_base) else {
+        let Some(gm) = game.game_manager() else {
             return;
         };
         let get_shadows: FnGetLightShadows = core::mem::transmute(
@@ -399,6 +409,7 @@ pub(super) unsafe fn apply_light_fade_now(
 /// Gently re-evaluate the nearest `N` shadow-casting lights around the active camera (0.5s cadence).
 /// Only updates lights that actually transition between cached and dynamic.
 pub(super) unsafe fn update_nearest_dynamic_lights(
+    game: &MainThread,
     module_base: usize,
     st: &mut MainThreadRenderState,
     nearest_n: usize,
@@ -408,10 +419,10 @@ pub(super) unsafe fn update_nearest_dynamic_lights(
         st.last_nearest_eval_sec = now_sec;
         st.last_applied_nearest_n = nearest_n;
 
-        let Some(gm) = get_game_manager(module_base) else {
+        let Some(gm) = game.game_manager() else {
             return;
         };
-        let Some(cam_pos) = active_camera_world_position(module_base, gm) else {
+        let Some(cam_pos) = active_camera_world_position(game, module_base, gm) else {
             return;
         };
 
@@ -431,7 +442,7 @@ pub(super) unsafe fn update_nearest_dynamic_lights(
                 let _ = ensure_light_saved(st, hd, shadows);
                 shadow_lights.push((sd, hd));
                 if nearest_n > 0
-                    && let Some(pos) = component_world_position(module_base, sd)
+                    && let Some(pos) = component_world_position(game, sd)
                 {
                     candidates.push(LightCandidate {
                         id: hd as usize,
@@ -490,12 +501,13 @@ pub(super) unsafe fn update_nearest_dynamic_lights(
 
         st.snapshot.smart_shadows_dynamic_count = dynamic_count;
         if transitions > 0 {
-            refresh_inspector(module_base, st);
+            refresh_inspector(game, module_base, st);
         }
     }
 }
 
 pub(super) unsafe fn restore_shadows_every_frame(
+    game: &MainThread,
     module_base: usize,
     st: &mut MainThreadRenderState,
     silent: bool,
@@ -507,7 +519,7 @@ pub(super) unsafe fn restore_shadows_every_frame(
         st.snapshot.smart_shadows_active = false;
         st.snapshot.smart_shadows_dynamic_count = 0;
 
-        let Some(gm) = get_game_manager(module_base) else {
+        let Some(gm) = game.game_manager() else {
             if !silent {
                 st.snapshot.last_action = "GameManager.Instance not available".to_string();
             }
@@ -540,7 +552,7 @@ pub(super) unsafe fn restore_shadows_every_frame(
         st.last_applied_light_fade = 0.0;
 
         apply_sectr_cull_shadows(module_base, st, false, true);
-        refresh_inspector(module_base, st);
+        refresh_inspector(game, module_base, st);
         if !silent {
             st.snapshot.last_action = format!(
                 "Restored {restored} lights, fade/volumetrics & SECTR CullShadows to vanilla"
@@ -551,13 +563,14 @@ pub(super) unsafe fn restore_shadows_every_frame(
 }
 
 pub(super) unsafe fn set_shadow_resolution(
+    game: &MainThread,
     module_base: usize,
     st: &mut MainThreadRenderState,
     res_opt: Option<i32>,
     silent: bool,
 ) {
     unsafe {
-        let Some(gm) = get_game_manager(module_base) else {
+        let Some(gm) = game.game_manager() else {
             if !silent {
                 st.snapshot.last_action = "GameManager.Instance not available".to_string();
             }

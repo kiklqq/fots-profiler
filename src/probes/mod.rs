@@ -8,13 +8,13 @@ pub use recorders::{
     dispose_recorders, ensure_recorders_on_main_thread, sample_recorders_on_main_thread,
 };
 
-use crate::ActiveHook;
+use crate::install_rva_hook;
 use crate::optimizations::{config, should_suppress_client_ai_now};
 use crate::rvas;
 use crate::stats::{ProbeId, record_probe};
 use core::ffi::c_void;
-use fots_modloader_abi::HookApi;
 use fots_modloader_il2cpp::{Il2CppObject, MethodInfo};
+use fots_modloader_sdk::hooks::{HookGroup, HookManager};
 use fots_modloader_sdk::log;
 use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -26,7 +26,6 @@ pub const REFLECTION_PROBE_THROTTLE_MS: f64 = 2000.0;
 // --- High-Resolution QPC Timing ---
 
 static QPC_FREQ: OnceLock<f64> = OnceLock::new();
-static PROBES_MODULE_BASE: AtomicUsize = AtomicUsize::new(0);
 static LAST_REFLECTION_REFRESH_QPC: AtomicI64 = AtomicI64::new(0);
 
 #[inline]
@@ -140,7 +139,7 @@ type FnGenerateDecals = unsafe extern "C-unwind" fn(
     method: *const MethodInfo,
 );
 
-static PROBE_HOOKS: OnceLock<Mutex<Vec<ActiveHook>>> = OnceLock::new();
+static PROBE_HOOKS: OnceLock<Mutex<HookGroup>> = OnceLock::new();
 
 macro_rules! define_simple_probe {
     ($orig:ident, $detour:ident, $probe_id:expr) => {
@@ -411,130 +410,125 @@ unsafe extern "C-unwind" fn detour_generate_decals(
 /// # Safety
 /// `module_base` must be the loaded base address of verified `GameAssembly.dll`.
 pub unsafe fn install_hooks(module_base: usize) -> Result<usize, String> {
-    unsafe { install_hooks_with_host(module_base, None) }
+    if module_base == 0 {
+        return Err("module_base is zero".to_string());
+    }
+    let hooks = HookManager::local(module_base);
+    unsafe { install_hooks_with_manager(&hooks) }
 }
 
-/// Install all focused QPC probe and MP client-AI suppression detours on `GameAssembly.dll`,
-/// routing through `host_hooks` when running as a `fots-loader` plugin.
+/// Install all focused QPC probe and MP client-AI suppression detours through `hooks`
+/// (`ctx.hooks()` or `HookManager::local`).
 ///
 /// # Safety
-/// `module_base` must be the loaded base address of verified `GameAssembly.dll`.
-pub unsafe fn install_hooks_with_host(
-    module_base: usize,
-    host_hooks: Option<HookApi>,
-) -> Result<usize, String> {
-    unsafe {
-        if module_base == 0 {
-            return Err("module_base is zero".to_string());
-        }
-        PROBES_MODULE_BASE.store(module_base, Ordering::Release);
-        let store = PROBE_HOOKS.get_or_init(|| Mutex::new(Vec::new()));
-        let mut guard = store.lock().unwrap_or_else(|e| e.into_inner());
-        if !guard.is_empty() {
-            return Ok(guard.len());
-        }
+/// `hooks` must target the loaded, SHA256-verified `GameAssembly.dll`.
+pub unsafe fn install_hooks_with_manager(hooks: &HookManager) -> Result<usize, String> {
+    let store = PROBE_HOOKS.get_or_init(|| Mutex::new(HookGroup::new()));
+    let mut guard = store.lock().unwrap_or_else(|e| e.into_inner());
+    if !guard.is_empty() {
+        return Ok(guard.len());
+    }
 
-        let entries: &[(rvas::VerifiedRva, *mut c_void, &AtomicUsize)] = &[
-            (
-                rvas::BEHAVIOR_MANAGER_UPDATE,
-                detour_behavior_update as *mut c_void,
-                &ORIG_BEHAVIOR_UPDATE,
-            ),
-            (
-                rvas::BEHAVIOR_MANAGER_TICK,
-                detour_behavior_tick as *mut c_void,
-                &ORIG_BEHAVIOR_TICK,
-            ),
-            // Intentionally do NOT hook `Proto.Character::LateUpdate` (`0x73AF80`): reserved for
-            // gameplay mods such as `multiplayer.dll` so MinHook never collides on `0x73AF80`.
-            (
-                rvas::HD_RENDER_PIPELINE_RENDER,
-                detour_hdrp_render as *mut c_void,
-                &ORIG_HDRP_RENDER,
-            ),
-            (
-                rvas::HD_SHADOW_MANAGER_RENDER_SHADOWS,
-                detour_render_shadows as *mut c_void,
-                &ORIG_RENDER_SHADOWS,
-            ),
-            (
-                rvas::REFLECTION_PROBE_UPDATER_REFRESH,
-                detour_reflection_probe_refresh as *mut c_void,
-                &ORIG_REFLECTION_PROBE_REFRESH,
-            ),
-            (
-                rvas::SECTR_CULLING_CAMERA_ON_PRE_CULL,
-                detour_sectr_on_pre_cull as *mut c_void,
-                &ORIG_SECTR_ON_PRE_CULL,
-            ),
-            (
-                rvas::RESOURCES_UNLOAD_UNUSED_ASSETS,
-                detour_unload_unused_assets as *mut c_void,
-                &ORIG_UNLOAD_UNUSED_ASSETS,
-            ),
-            (
-                rvas::GAME_MANAGER_REFRESH_SCENES,
-                detour_gm_refresh_scenes as *mut c_void,
-                &ORIG_GM_REFRESH_SCENES,
-            ),
-            (
-                rvas::GROVE_BRAIN_TICK,
-                detour_grove_brain_tick as *mut c_void,
-                &ORIG_GROVE_BRAIN_TICK,
-            ),
-            (
-                rvas::CHARACTER_MODEL_GENERATE_DECALS,
-                detour_generate_decals as *mut c_void,
-                &ORIG_GENERATE_DECALS,
-            ),
-            (
-                rvas::FPS_CUSTOM_LIGHT_UPDATE,
-                detour_fps_custom_light_update as *mut c_void,
-                &ORIG_FPS_CUSTOM_LIGHT_UPDATE,
-            ),
-            (
-                rvas::PLAYER_MANAGER_AUTOSAVE,
-                detour_pm_autosave as *mut c_void,
-                &ORIG_PM_AUTOSAVE,
-            ),
-        ];
+    let entries: &[(rvas::VerifiedRva, *mut c_void, &AtomicUsize)] = &[
+        (
+            rvas::BEHAVIOR_MANAGER_UPDATE,
+            detour_behavior_update as *mut c_void,
+            &ORIG_BEHAVIOR_UPDATE,
+        ),
+        (
+            rvas::BEHAVIOR_MANAGER_TICK,
+            detour_behavior_tick as *mut c_void,
+            &ORIG_BEHAVIOR_TICK,
+        ),
+        // Intentionally do NOT hook `Proto.Character::LateUpdate` (`0x73AF80`): reserved for
+        // gameplay mods such as `multiplayer.dll` so MinHook never collides on `0x73AF80`.
+        (
+            rvas::HD_RENDER_PIPELINE_RENDER,
+            detour_hdrp_render as *mut c_void,
+            &ORIG_HDRP_RENDER,
+        ),
+        (
+            rvas::HD_SHADOW_MANAGER_RENDER_SHADOWS,
+            detour_render_shadows as *mut c_void,
+            &ORIG_RENDER_SHADOWS,
+        ),
+        (
+            rvas::REFLECTION_PROBE_UPDATER_REFRESH,
+            detour_reflection_probe_refresh as *mut c_void,
+            &ORIG_REFLECTION_PROBE_REFRESH,
+        ),
+        (
+            rvas::SECTR_CULLING_CAMERA_ON_PRE_CULL,
+            detour_sectr_on_pre_cull as *mut c_void,
+            &ORIG_SECTR_ON_PRE_CULL,
+        ),
+        (
+            rvas::RESOURCES_UNLOAD_UNUSED_ASSETS,
+            detour_unload_unused_assets as *mut c_void,
+            &ORIG_UNLOAD_UNUSED_ASSETS,
+        ),
+        (
+            rvas::GAME_MANAGER_REFRESH_SCENES,
+            detour_gm_refresh_scenes as *mut c_void,
+            &ORIG_GM_REFRESH_SCENES,
+        ),
+        (
+            rvas::GROVE_BRAIN_TICK,
+            detour_grove_brain_tick as *mut c_void,
+            &ORIG_GROVE_BRAIN_TICK,
+        ),
+        (
+            rvas::CHARACTER_MODEL_GENERATE_DECALS,
+            detour_generate_decals as *mut c_void,
+            &ORIG_GENERATE_DECALS,
+        ),
+        (
+            rvas::FPS_CUSTOM_LIGHT_UPDATE,
+            detour_fps_custom_light_update as *mut c_void,
+            &ORIG_FPS_CUSTOM_LIGHT_UPDATE,
+        ),
+        (
+            rvas::PLAYER_MANAGER_AUTOSAVE,
+            detour_pm_autosave as *mut c_void,
+            &ORIG_PM_AUTOSAVE,
+        ),
+    ];
 
-        let mut installed = Vec::with_capacity(entries.len());
-        let mut skipped: usize = 0;
-        for &(entry, detour, orig_slot) in entries {
-            match ActiveHook::install_rva(module_base, entry, detour, orig_slot, host_hooks) {
-                Ok(hook) => installed.push(hook),
-                Err(err) => {
-                    skipped += 1;
-                    orig_slot.store(0, Ordering::Release);
-                    log::log_warn(
-                        "profiler-probes",
-                        format!(
-                            "skipping probe {} (RVA 0x{:X}, likely claimed by higher-priority mod): {err}",
-                            entry.name, entry.method.rva
-                        ),
-                    );
-                }
+    let mut installed = HookGroup::new();
+    let mut skipped: usize = 0;
+    for &(entry, detour, orig_slot) in entries {
+        match unsafe { install_rva_hook(hooks, entry, detour, orig_slot) } {
+            Ok(hook) => installed.push(hook),
+            Err(err) => {
+                skipped += 1;
+                orig_slot.store(0, Ordering::Release);
+                log::log_warn(
+                    "profiler-probes",
+                    format!(
+                        "skipping probe {} (RVA 0x{:X}, likely claimed by higher-priority mod): {err}",
+                        entry.name, entry.method.rva
+                    ),
+                );
             }
         }
-
-        let count = installed.len();
-        guard.extend(installed);
-        if skipped > 0 {
-            log::log_info(
-                "profiler-probes",
-                format!(
-                    "installed {count} focused QPC probe / MP-AI hooks (skipped {skipped} unavailable/claimed)"
-                ),
-            );
-        } else {
-            log::log_info(
-                "profiler-probes",
-                format!("installed {count} focused QPC probe / MP-AI hooks"),
-            );
-        }
-        Ok(count)
     }
+
+    let count = installed.len();
+    *guard = installed;
+    if skipped > 0 {
+        log::log_info(
+            "profiler-probes",
+            format!(
+                "installed {count} focused QPC probe / MP-AI hooks (skipped {skipped} unavailable/claimed)"
+            ),
+        );
+    } else {
+        log::log_info(
+            "profiler-probes",
+            format!("installed {count} focused QPC probe / MP-AI hooks"),
+        );
+    }
+    Ok(count)
 }
 
 /// Remove all installed probe hooks cleanly.
@@ -543,13 +537,13 @@ pub fn remove_hooks() {
         let mut guard = store.lock().unwrap_or_else(|e| e.into_inner());
         guard.clear();
     }
-    PROBES_MODULE_BASE.store(0, Ordering::Release);
     LAST_REFLECTION_REFRESH_QPC.store(0, Ordering::Release);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fots_modloader_abi::HookApi;
     use std::sync::atomic::AtomicU64;
 
     #[test]
@@ -648,7 +642,8 @@ mod tests {
         remove_hooks();
         ORIG_FPS_CUSTOM_LIGHT_UPDATE.store(0xDEAD_BEEF, Ordering::Release);
 
-        let installed = unsafe { install_hooks_with_host(0x1_8000_0000, Some(api)) }
+        let mgr = HookManager::from_host(api);
+        let installed = unsafe { install_hooks_with_manager(&mgr) }
             .expect("claimed probe RVA should be skipped instead of failing install");
         assert_eq!(installed, 11);
         assert_eq!(ORIG_FPS_CUSTOM_LIGHT_UPDATE.load(Ordering::Acquire), 0);

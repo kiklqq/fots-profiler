@@ -1,22 +1,19 @@
-//! MinHook detours and main-thread / background fast-load helpers for `optimizations`.
+//! Hook detours and main-thread / background fast-load helpers for `optimizations`.
 
 use super::{config, detect_operables};
-use crate::ActiveHook;
+use crate::install_rva_hook;
 use crate::rvas;
 use crate::stats::log_counters;
-use core::ffi::{c_char, c_void};
-use fots_modloader_abi::HookApi;
+use core::ffi::c_void;
 use fots_modloader_il2cpp::{Il2CppObject, Il2CppString, MethodInfo};
+use fots_modloader_sdk::game::MainThread;
+use fots_modloader_sdk::hooks::{HookGroup, HookManager};
 use fots_modloader_sdk::log;
 use std::fs::File;
 use std::io::Read;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
-use windows_sys::Win32::Foundation::HMODULE;
-use windows_sys::Win32::System::LibraryLoader::{
-    GetModuleFileNameW, GetModuleHandleW, GetProcAddress,
-};
 
 /// `UnityEngine.LogType::Log` (info level).
 const UNITY_LOG_TYPE_LOG: i32 = 3;
@@ -27,7 +24,8 @@ const UNITY_THREAD_PRIORITY_HIGH: i32 = 4;
 /// `UnityEngine.ThreadPriority::Normal`.
 const UNITY_THREAD_PRIORITY_NORMAL: i32 = 2;
 
-static OPT_HOOKS: OnceLock<Mutex<Vec<ActiveHook>>> = OnceLock::new();
+static OPT_HOOKS: OnceLock<Mutex<HookGroup>> = OnceLock::new();
+static EXE_DIR: OnceLock<PathBuf> = OnceLock::new();
 pub(super) static ORIG_INTERNAL_LOG: AtomicUsize = AtomicUsize::new(0);
 pub(super) static ORIG_INTERNAL_LOG_EXCEPTION: AtomicUsize = AtomicUsize::new(0);
 static ORIG_GROVE_BT_PRINT: AtomicUsize = AtomicUsize::new(0);
@@ -58,59 +56,32 @@ type FnGroveBtPrint = unsafe extern "C-unwind" fn(
     method: *const MethodInfo,
 ) -> i32;
 type FnWatchFiles = unsafe extern "C-unwind" fn(this: *mut Il2CppObject, method: *const MethodInfo);
-type FnIl2CppResolveIcall = unsafe extern "C" fn(name: *const c_char) -> *const c_void;
-type FnSetBgLoadingPriority = unsafe extern "C" fn(priority: i32);
 
-/// Resolve a Unity icall function pointer via `Il2CppApi::il2cpp_resolve_icall` (with
-/// `GetProcAddress` fallback if `Il2CppApi` is not initialized yet).
-///
-/// # Safety
-/// Must be called after `GameAssembly.dll` is loaded and IL2CPP icalls are registered.
-pub unsafe fn resolve_il2cpp_icall(module_base: usize, icall_nul: &[u8]) -> Option<*const c_void> {
-    unsafe {
-        if module_base == 0 || icall_nul.last() != Some(&0) {
-            return None;
-        }
-        let ptr = if let Some(api) = fots_modloader_il2cpp::Il2CppApi::get() {
-            (api.il2cpp_resolve_icall)(icall_nul.as_ptr() as *const c_char)
-        } else {
-            let module = module_base as HMODULE;
-            let proc = GetProcAddress(module, c"il2cpp_resolve_icall".as_ptr().cast())?;
-            let resolver: FnIl2CppResolveIcall = core::mem::transmute(proc);
-            resolver(icall_nul.as_ptr() as *const c_char)
-        };
-        (!ptr.is_null()).then_some(ptr)
+/// Record the game executable directory (e.g. from `PluginContext::exe_dir`) for asset prefetch.
+pub fn set_exe_dir(dir: &Path) {
+    if !dir.as_os_str().is_empty() {
+        let _ = EXE_DIR.set(dir.to_path_buf());
     }
 }
 
 /// Apply `UnityEngine.Application::set_backgroundLoadingPriority` on the Unity main thread
 /// whenever `OptConfig::high_bg_load_priority` changes (or on first tick).
-///
-/// # Safety
-/// Must only be called on the Unity main thread after `il2cpp_init`.
-pub unsafe fn sync_background_loading_priority_on_main_thread(module_base: usize) {
-    unsafe {
-        let want_high = config().high_bg_load_priority.load(Ordering::Relaxed);
-        let desired_val = if want_high {
-            UNITY_THREAD_PRIORITY_HIGH
-        } else {
-            UNITY_THREAD_PRIORITY_NORMAL
-        };
-        if APPLIED_BG_PRIORITY_STATE.load(Ordering::Relaxed) == desired_val {
-            return;
-        }
-        if let Some(fn_ptr) = resolve_il2cpp_icall(
-            module_base,
-            b"UnityEngine.Application::set_backgroundLoadingPriority\0",
-        ) {
-            let setter: FnSetBgLoadingPriority = core::mem::transmute(fn_ptr);
-            setter(desired_val);
-            APPLIED_BG_PRIORITY_STATE.store(desired_val, Ordering::Relaxed);
-            log::log_info(
-                "profiler-opt",
-                format!("Application.backgroundLoadingPriority set to {desired_val}"),
-            );
-        }
+pub fn sync_background_loading_priority_on_main_thread(game: &MainThread) {
+    let want_high = config().high_bg_load_priority.load(Ordering::Relaxed);
+    let desired_val = if want_high {
+        UNITY_THREAD_PRIORITY_HIGH
+    } else {
+        UNITY_THREAD_PRIORITY_NORMAL
+    };
+    if APPLIED_BG_PRIORITY_STATE.load(Ordering::Relaxed) == desired_val {
+        return;
+    }
+    if game.set_high_background_loading_priority(want_high) {
+        APPLIED_BG_PRIORITY_STATE.store(desired_val, Ordering::Relaxed);
+        log::log_info(
+            "profiler-opt",
+            format!("Application.backgroundLoadingPriority set to {desired_val}"),
+        );
     }
 }
 
@@ -154,17 +125,12 @@ pub fn maybe_start_asset_prefetch() {
 }
 
 fn locate_sharedassets2() -> Option<PathBuf> {
-    let mut buf = [0u16; 1024];
-    let len = unsafe {
-        let exe = GetModuleHandleW(core::ptr::null());
-        GetModuleFileNameW(exe, buf.as_mut_ptr(), buf.len() as u32) as usize
+    let base_dir = if let Some(dir) = EXE_DIR.get() {
+        dir.clone()
+    } else {
+        std::env::current_exe().ok()?.parent()?.to_path_buf()
     };
-    if len == 0 || len >= buf.len() {
-        return None;
-    }
-    let exe_path = PathBuf::from(String::from_utf16_lossy(&buf[..len]));
-    let candidate = exe_path
-        .parent()?
+    let candidate = base_dir
         .join("Flight of the Swallow_Data")
         .join("sharedassets2.assets");
     candidate.exists().then_some(candidate)
@@ -176,85 +142,75 @@ fn locate_sharedassets2() -> Option<PathBuf> {
 /// # Safety
 /// `module_base` must be the loaded base address of verified `GameAssembly.dll` (`4be738e2...0550`).
 pub unsafe fn install_hooks(module_base: usize) -> Result<usize, String> {
-    unsafe { install_hooks_with_host(module_base, None) }
+    if module_base == 0 {
+        return Err("module_base is zero".to_string());
+    }
+    let hooks = HookManager::local(module_base);
+    unsafe { install_hooks_with_manager(&hooks) }
 }
 
-/// Install all safe optimization detours against `GameAssembly.dll` at `module_base`,
-/// routing through `host_hooks` when running as a `fots-loader` plugin.
+/// Install all safe optimization detours through `hooks` (`ctx.hooks()` or `HookManager::local`).
 ///
 /// # Safety
-/// `module_base` must be the loaded base address of verified `GameAssembly.dll` (`4be738e2...0550`).
-pub unsafe fn install_hooks_with_host(
-    module_base: usize,
-    host_hooks: Option<HookApi>,
-) -> Result<usize, String> {
-    unsafe {
-        if module_base == 0 {
-            return Err("module_base is zero".to_string());
-        }
-        let store = OPT_HOOKS.get_or_init(|| Mutex::new(Vec::new()));
-        let mut guard = store.lock().unwrap_or_else(|e| e.into_inner());
-        if !guard.is_empty() {
-            return Ok(guard.len());
-        }
-
-        let targets: &[(rvas::VerifiedRva, *mut c_void, &AtomicUsize)] = &[
-            (
-                rvas::DEBUG_LOG_HANDLER_INTERNAL_LOG,
-                detour_internal_log as *mut c_void,
-                &ORIG_INTERNAL_LOG,
-            ),
-            (
-                rvas::DEBUG_LOG_HANDLER_INTERNAL_LOG_EXCEPTION,
-                detour_internal_log_exception as *mut c_void,
-                &ORIG_INTERNAL_LOG_EXCEPTION,
-            ),
-            (
-                rvas::GROVE_BT_BASE_PRINT,
-                detour_grove_bt_print as *mut c_void,
-                &ORIG_GROVE_BT_PRINT,
-            ),
-            (
-                rvas::DIALOGUE_DATABASE_WATCH_FILES,
-                detour_dialogue_watch_files as *mut c_void,
-                &ORIG_DIALOGUE_WATCH_FILES,
-            ),
-            (
-                rvas::BRAIN_MAP_WATCH_FILES,
-                detour_brain_map_watch_files as *mut c_void,
-                &ORIG_BRAIN_MAP_WATCH_FILES,
-            ),
-            (
-                rvas::ITEM_CUSTOM_CONVERSATION_WATCH_FILES,
-                detour_item_conv_watch_files as *mut c_void,
-                &ORIG_ITEM_CONV_WATCH_FILES,
-            ),
-            (
-                rvas::CHARACTER_DETECT_OPERABLES,
-                detect_operables::detour_detect_operables as *mut c_void,
-                &detect_operables::ORIG_DETECT_OPERABLES,
-            ),
-        ];
-
-        let mut installed = Vec::with_capacity(targets.len());
-        for &(entry, detour, orig_slot) in targets {
-            installed.push(ActiveHook::install_rva(
-                module_base,
-                entry,
-                detour,
-                orig_slot,
-                host_hooks,
-            )?);
-        }
-
-        let count = installed.len();
-        guard.extend(installed);
-        log::log_info(
-            "profiler-opt",
-            format!("installed {count} safe optimization hooks"),
-        );
-        Ok(count)
+/// `hooks` must target the loaded, SHA256-verified `GameAssembly.dll` (`4be738e2...0550`).
+pub unsafe fn install_hooks_with_manager(hooks: &HookManager) -> Result<usize, String> {
+    let store = OPT_HOOKS.get_or_init(|| Mutex::new(HookGroup::new()));
+    let mut guard = store.lock().unwrap_or_else(|e| e.into_inner());
+    if !guard.is_empty() {
+        return Ok(guard.len());
     }
+
+    let targets: &[(rvas::VerifiedRva, *mut c_void, &AtomicUsize)] = &[
+        (
+            rvas::DEBUG_LOG_HANDLER_INTERNAL_LOG,
+            detour_internal_log as *mut c_void,
+            &ORIG_INTERNAL_LOG,
+        ),
+        (
+            rvas::DEBUG_LOG_HANDLER_INTERNAL_LOG_EXCEPTION,
+            detour_internal_log_exception as *mut c_void,
+            &ORIG_INTERNAL_LOG_EXCEPTION,
+        ),
+        (
+            rvas::GROVE_BT_BASE_PRINT,
+            detour_grove_bt_print as *mut c_void,
+            &ORIG_GROVE_BT_PRINT,
+        ),
+        (
+            rvas::DIALOGUE_DATABASE_WATCH_FILES,
+            detour_dialogue_watch_files as *mut c_void,
+            &ORIG_DIALOGUE_WATCH_FILES,
+        ),
+        (
+            rvas::BRAIN_MAP_WATCH_FILES,
+            detour_brain_map_watch_files as *mut c_void,
+            &ORIG_BRAIN_MAP_WATCH_FILES,
+        ),
+        (
+            rvas::ITEM_CUSTOM_CONVERSATION_WATCH_FILES,
+            detour_item_conv_watch_files as *mut c_void,
+            &ORIG_ITEM_CONV_WATCH_FILES,
+        ),
+        (
+            rvas::CHARACTER_DETECT_OPERABLES,
+            detect_operables::detour_detect_operables as *mut c_void,
+            &detect_operables::ORIG_DETECT_OPERABLES,
+        ),
+    ];
+
+    let mut installed = HookGroup::new();
+    for &(entry, detour, orig_slot) in targets {
+        let handle = unsafe { install_rva_hook(hooks, entry, detour, orig_slot)? };
+        installed.push(handle);
+    }
+
+    let count = installed.len();
+    *guard = installed;
+    log::log_info(
+        "profiler-opt",
+        format!("installed {count} safe optimization hooks"),
+    );
+    Ok(count)
 }
 
 /// Remove all installed optimization detours cleanly.

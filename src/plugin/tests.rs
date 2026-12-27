@@ -1,15 +1,24 @@
-use super::tabs::{PluginUiState, tab_draw_profiler, ui_state};
-use super::*;
-use crate::ActiveHook;
+#![allow(unsafe_code)]
+
+use super::ProfilerPlugin;
+use crate::install_rva_hook;
 use crate::rvas;
-use crate::stats::ProbeId;
-use core::ffi::CStr;
-use fots_modloader_abi::{HookApi, UiChildFn};
-use std::sync::atomic::AtomicU64;
+use crate::stats::{self, ProbeId};
+use core::ffi::{CStr, c_char, c_void};
+use fots_modloader_abi::{FOTS_ABI_VERSION, HookApi, PLUGIN_FLAG_RUNTIME_INIT, UiApi, UiChildFn};
+use fots_modloader_sdk::hooks::HookManager;
+use fots_modloader_sdk::plugin::Plugin;
+use fots_modloader_sdk::ui::Ui;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 #[test]
 fn fots_plugin_info_returns_expected_metadata() {
-    let info_ptr = unsafe { fots_plugin_info() };
+    assert_eq!(ProfilerPlugin::META.name, "profiler");
+    assert_eq!(ProfilerPlugin::META.version, "0.3.0");
+    assert_eq!(ProfilerPlugin::META.load_order, 50);
+    assert_eq!(ProfilerPlugin::META.ui_tab, Some("Profiler"));
+
+    let info_ptr = crate::__fots_plugin_abi::fots_plugin_info();
     assert!(!info_ptr.is_null());
     let info = unsafe { *info_ptr };
     assert_eq!(info.abi_version, FOTS_ABI_VERSION);
@@ -25,9 +34,10 @@ fn fots_plugin_info_returns_expected_metadata() {
 }
 
 #[test]
-fn active_hook_host_lifecycle_creates_enables_and_removes_on_drop() {
+fn host_hook_manager_lifecycle_creates_enables_and_removes_on_drop() {
     static CREATED: AtomicU64 = AtomicU64::new(0);
     static ENABLED: AtomicU64 = AtomicU64::new(0);
+    static DISABLED: AtomicU64 = AtomicU64::new(0);
     static REMOVED: AtomicU64 = AtomicU64::new(0);
 
     unsafe extern "C" fn mock_create_raw(
@@ -61,8 +71,13 @@ fn active_hook_host_lifecycle_creates_enables_and_removes_on_drop() {
             0
         }
     }
-    unsafe extern "C" fn mock_disable(_handle: u64) -> i32 {
-        1
+    unsafe extern "C" fn mock_disable(handle: u64) -> i32 {
+        if handle != 0 {
+            DISABLED.fetch_add(1, Ordering::Relaxed);
+            1
+        } else {
+            0
+        }
     }
     unsafe extern "C" fn mock_remove(handle: u64) -> i32 {
         if handle != 0 {
@@ -73,34 +88,35 @@ fn active_hook_host_lifecycle_creates_enables_and_removes_on_drop() {
         }
     }
 
-    let api = HookApi {
+    let hooks = HookManager::from_host(HookApi {
         create_raw: mock_create_raw,
         create_rva: mock_create_rva,
         enable: mock_enable,
         disable: mock_disable,
         remove: mock_remove,
-    };
+    });
     let orig_slot = AtomicUsize::new(0);
     {
         let hook = unsafe {
-            ActiveHook::install_rva(
-                0x1_8000_0000,
+            install_rva_hook(
+                &hooks,
                 rvas::DEBUG_LOG_HANDLER_INTERNAL_LOG,
                 mock_disable as *mut c_void,
                 &orig_slot,
-                Some(api),
             )
         }
-        .expect("host ActiveHook install should succeed");
+        .expect("host HookManager install should succeed");
         assert_eq!(
             orig_slot.load(Ordering::Acquire),
             0x1000_0000 + rvas::DEBUG_LOG_HANDLER_INTERNAL_LOG.method.rva
         );
         assert_eq!(CREATED.load(Ordering::Relaxed), 1);
         assert_eq!(ENABLED.load(Ordering::Relaxed), 1);
+        assert_eq!(DISABLED.load(Ordering::Relaxed), 0);
         assert_eq!(REMOVED.load(Ordering::Relaxed), 0);
         drop(hook);
     }
+    assert_eq!(DISABLED.load(Ordering::Relaxed), 1);
     assert_eq!(REMOVED.load(Ordering::Relaxed), 1);
 }
 
@@ -337,19 +353,16 @@ fn single_profiler_tab_renders_all_three_subtabs_without_removed_junk() {
         card_begin: m_card_begin,
     };
 
-    {
-        let mut st = ui_state().lock().unwrap_or_else(|e| e.into_inner());
-        *st = PluginUiState::default();
-    }
+    let render_with = |plugin: &mut ProfilerPlugin, state: &mut MockUiState| {
+        let mut ui =
+            unsafe { Ui::from_raw((state as *mut MockUiState).cast::<c_void>(), &MOCK_UI_API) };
+        plugin.draw_ui(&mut ui);
+    };
+
+    let mut plugin = ProfilerPlugin::default();
 
     let mut overview = MockUiState::default();
-    unsafe {
-        tab_draw_profiler(
-            (&mut overview as *mut MockUiState) as *mut c_void,
-            &MOCK_UI_API,
-            core::ptr::null_mut(),
-        );
-    }
+    render_with(&mut plugin, &mut overview);
     assert!((stats::gpu_dx11_ms() - 7.25).abs() < 1e-4);
     assert!((stats::present_frame_ms() - 16.5).abs() < 1e-4);
     assert_eq!(overview.sparklines, 1);
@@ -384,13 +397,7 @@ fn single_profiler_tab_renders_all_three_subtabs_without_removed_junk() {
         click_tab: Some("Optimizer".to_string()),
         ..MockUiState::default()
     };
-    unsafe {
-        tab_draw_profiler(
-            (&mut optimizer as *mut MockUiState) as *mut c_void,
-            &MOCK_UI_API,
-            core::ptr::null_mut(),
-        );
-    }
+    render_with(&mut plugin, &mut optimizer);
     assert!(optimizer.buttons.iter().any(|b| b == "Restore Vanilla"));
     assert!(
         optimizer
@@ -499,13 +506,7 @@ fn single_profiler_tab_renders_all_three_subtabs_without_removed_junk() {
         click_tab: Some("Hotspots".to_string()),
         ..MockUiState::default()
     };
-    unsafe {
-        tab_draw_profiler(
-            (&mut hotspots_hidden as *mut MockUiState) as *mut c_void,
-            &MOCK_UI_API,
-            core::ptr::null_mut(),
-        );
-    }
+    render_with(&mut plugin, &mut hotspots_hidden);
     assert!(
         hotspots_hidden
             .selectable_tabs
@@ -529,13 +530,7 @@ fn single_profiler_tab_renders_all_three_subtabs_without_removed_junk() {
         toggle_checkbox: Some("Show zero-call probes".to_string()),
         ..MockUiState::default()
     };
-    unsafe {
-        tab_draw_profiler(
-            (&mut hotspots_all as *mut MockUiState) as *mut c_void,
-            &MOCK_UI_API,
-            core::ptr::null_mut(),
-        );
-    }
+    render_with(&mut plugin, &mut hotspots_all);
     for id in ProbeId::ALL {
         assert!(
             hotspots_all
