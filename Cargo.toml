@@ -12,14 +12,14 @@ name = "profiler"
 crate-type = ["cdylib"]
 
 [dependencies]
-fots-modloader-sdk = { git = "https://github.com/kiklqq/fots-modloader", rev = "73889b01ab00172e0526b3b63cf809e8d0ed84be" }
-fots-modloader-il2cpp = { git = "https://github.com/kiklqq/fots-modloader", rev = "73889b01ab00172e0526b3b63cf809e8d0ed84be" }
+fots-modloader-sdk = { git = "https://github.com/kiklqq/fots-modloader", rev = "f9290298258e41cc35a5b376c803f26a5419a4c6" }
+fots-modloader-il2cpp = { git = "https://github.com/kiklqq/fots-modloader", rev = "f9290298258e41cc35a5b376c803f26a5419a4c6" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 windows-sys = { version = "0.59", features = ["Win32_System_Performance"] }
 
 [dev-dependencies]
-fots-modloader-abi = { git = "https://github.com/kiklqq/fots-modloader", rev = "73889b01ab00172e0526b3b63cf809e8d0ed84be" }
+fots-modloader-abi = { git = "https://github.com/kiklqq/fots-modloader", rev = "f9290298258e41cc35a5b376c803f26a5419a4c6" }
 
 [profile.release]
 lto = "thin"
