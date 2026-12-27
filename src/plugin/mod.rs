@@ -16,18 +16,29 @@ use crate::stats;
 use fots_modloader_sdk::game::MainThread;
 use fots_modloader_sdk::plugin::{Plugin, PluginContext, PluginMeta};
 use fots_modloader_sdk::ui::Ui;
+use std::sync::{Mutex, OnceLock};
 
 const SUPPRESS_CLIENT_AI_KEY: &str = "suppress_client_ai";
 
+static UI_STATE: OnceLock<Mutex<tabs::PluginUiState>> = OnceLock::new();
+
+fn ui_state() -> &'static Mutex<tabs::PluginUiState> {
+    UI_STATE.get_or_init(|| Mutex::new(tabs::PluginUiState::default()))
+}
+
 /// Live profiler & optimizer plugin exported via [`fots_modloader_sdk::export_plugin!`].
 #[derive(Default)]
-pub struct ProfilerPlugin {
-    ui_state: tabs::PluginUiState,
-}
+pub struct ProfilerPlugin;
 
 impl ProfilerPlugin {
     /// Render the `"Profiler"` overlay tab and publish live DX11 GPU/Present frame timings.
+    #[cfg(test)]
     pub(super) fn draw_ui(&mut self, ui: &mut Ui<'_>) {
+        let mut state = ui_state().lock().unwrap_or_else(|e| e.into_inner());
+        Self::draw_ui_with_state(ui, &mut state);
+    }
+
+    fn draw_ui_with_state(ui: &mut Ui<'_>, state: &mut tabs::PluginUiState) {
         let live_gpu_ms = ui.gpu_frame_ms();
         if live_gpu_ms > 0.0 {
             stats::set_gpu_dx11_ms(live_gpu_ms as f64);
@@ -36,7 +47,7 @@ impl ProfilerPlugin {
         if live_present_ms > 0.0 {
             stats::set_present_frame_ms(live_present_ms as f64);
         }
-        tabs::draw_profiler_tab(ui, &mut self.ui_state, live_gpu_ms, live_present_ms);
+        tabs::draw_profiler_tab(ui, state, live_gpu_ms, live_present_ms);
     }
 }
 
@@ -63,7 +74,7 @@ impl Plugin for ProfilerPlugin {
             "profiler v0.3.0 initialized via fots-sdk at GameAssembly 0x{ga_base:X} (opt_hooks={opt_count}, probe_hooks={probe_count}, tabs=1)"
         ));
 
-        Ok(Self::default())
+        Ok(Self)
     }
 
     fn on_scene_loaded(&mut self, _scene_handle: i32, mode: i32, _game: &MainThread) {
@@ -80,8 +91,10 @@ impl Plugin for ProfilerPlugin {
         crate::on_main_thread_tick(game);
     }
 
-    fn on_ui(&mut self, ui: &mut Ui<'_>, _ctx: &PluginContext) {
-        self.draw_ui(ui);
+    fn draw_ui_independent(ui: &mut Ui<'_>, _ctx: &PluginContext) -> bool {
+        let mut state = ui_state().lock().unwrap_or_else(|e| e.into_inner());
+        Self::draw_ui_with_state(ui, &mut state);
+        true
     }
 
     fn shutdown(&mut self, ctx: &PluginContext) {

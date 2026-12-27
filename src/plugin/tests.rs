@@ -359,7 +359,7 @@ fn single_profiler_tab_renders_all_three_subtabs_without_removed_junk() {
         plugin.draw_ui(&mut ui);
     };
 
-    let mut plugin = ProfilerPlugin::default();
+    let mut plugin = ProfilerPlugin;
 
     let mut overview = MockUiState::default();
     render_with(&mut plugin, &mut overview);
