@@ -415,13 +415,13 @@ fn single_profiler_tab_renders_all_three_subtabs_without_removed_junk() {
         optimizer
             .selectable_tabs
             .iter()
-            .any(|(t, sel)| t == "Default" && *sel)
+            .any(|(t, sel)| t == "Default" && !*sel)
     );
     assert!(
         optimizer
             .selectable_tabs
             .iter()
-            .any(|(t, sel)| t == "512" && !*sel)
+            .any(|(t, sel)| t == "512" && *sel)
     );
     assert!(
         optimizer
@@ -433,13 +433,13 @@ fn single_profiler_tab_renders_all_three_subtabs_without_removed_junk() {
         optimizer
             .selectable_tabs
             .iter()
-            .any(|(t, sel)| t == "Off" && *sel)
+            .any(|(t, sel)| t == "Off" && !*sel)
     );
     assert!(
         optimizer
             .selectable_tabs
             .iter()
-            .any(|(t, _)| t == "Quality")
+            .any(|(t, sel)| t == "Quality" && *sel)
     );
     assert!(
         optimizer

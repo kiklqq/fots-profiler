@@ -67,6 +67,17 @@ impl Plugin for ProfilerPlugin {
         optimizations::set_exe_dir(ctx.exe_dir());
         optimizations::set_client_ai_suppressed(ctx.shared_flag(SUPPRESS_CLIENT_AI_KEY) != 0);
 
+        match ctx.mod_data_dir("profiler") {
+            Ok(data_dir) => {
+                optimizations::init_settings_path_and_load(&data_dir, optimizations::config());
+            }
+            Err(e) => {
+                ctx.warn(format!(
+                    "failed to resolve profiler settings directory (using defaults): {e}"
+                ));
+            }
+        }
+
         let (opt_count, probe_count) = crate::init_with_hooks(ga_base, ctx.hooks())
             .map_err(|e| format!("failed to install host hooks: {e}"))?;
 

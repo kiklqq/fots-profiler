@@ -2,6 +2,7 @@
 
 pub mod detect_operables;
 mod hooks;
+pub mod persistence;
 pub mod presets;
 #[cfg(test)]
 mod tests;
@@ -10,6 +11,11 @@ pub use detect_operables::{DETECT_OPERABLES_DEBOUNCE_MS, OperableDebounceTracker
 pub use hooks::{
     install_hooks, install_hooks_with_manager, maybe_start_asset_prefetch, remove_hooks,
     set_exe_dir, sync_background_loading_priority_on_main_thread,
+};
+pub use persistence::{
+    PersistedGcMode, PersistedSettings, SAVE_DEBOUNCE_SEC, SETTINGS_FILE_NAME,
+    apply_settings_to_config, flush_if_dirty, init_settings_path_and_load, load_config_from_path,
+    poll_debounced_save, save_config_to_path, settings_from_config,
 };
 pub use presets::{OptPreset, PRESET_BALANCED, PRESET_PERFORMANCE, PRESET_QUALITY, PresetSpec};
 
@@ -22,9 +28,9 @@ use hooks::{
 use crate::gc_tuner::{
     DEFAULT_GC_TIME_SLICE_MS, GcMode, MAX_GC_TIME_SLICE_MS, MIN_GC_TIME_SLICE_MS,
 };
-use crate::rendering::MAX_LIGHT_FADE_DISTANCE_M;
+use crate::rendering::{DlssMode, FrameSettingKind, FrameSettingsState, MAX_LIGHT_FADE_DISTANCE_M};
 use crate::stats::ActiveFlagsSnapshot;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU16, AtomicU32, Ordering};
 
 /// Atomic runtime configuration shared between the Unity main thread, hooked detours,
 /// and the DX11 `egui` render thread.
@@ -72,11 +78,26 @@ pub struct OptConfig {
     pub gc_mode: AtomicI32,
     /// Boehm incremental GC max time slice stored as `f32::to_bits()` (Balanced default `2.5` ms).
     pub gc_time_slice_ms_bits: AtomicU32,
+    /// Desired NVIDIA DLSS mode (`0=Off, 1=Quality, 2=Balanced, 3=Performance`).
+    pub dlss_mode: AtomicI32,
+    /// Shadow map resolution override (`0` = vanilla default / `None`, `512..=2048` = `Some(px)`).
+    pub shadow_resolution_override: AtomicI32,
+    /// Packed 11-bit bitmask of HDRP `FrameSettingsField` visual effect toggles.
+    pub frame_settings_bits: AtomicU16,
+    /// Whether `frame_settings_bits` should be applied to `HDAdditionalCameraData` on scene load
+    /// (`false` after `Restore Vanilla` so vanilla camera `FrameSettings` remain untouched).
+    pub has_custom_frame_settings: AtomicBool,
+    /// Set by UI controls when persisted settings have changed and need debounced disk flush.
+    dirty: AtomicBool,
 }
 
 impl OptConfig {
     /// Construct configuration matching the default **`Balanced`** preset (auto-applied 1s post-scene-load).
     pub const fn new_defaults() -> Self {
+        let default_shadow_res = match PRESET_BALANCED.shadow_resolution_override {
+            Some(px) => px,
+            None => 0,
+        };
         Self {
             active_preset: AtomicI32::new(OptPreset::Balanced.as_raw()),
             probes_enabled: AtomicBool::new(false),
@@ -99,6 +120,11 @@ impl OptConfig {
             suppress_client_ai_enabled: AtomicBool::new(true),
             gc_mode: AtomicI32::new(PRESET_BALANCED.gc_mode.as_il2cpp_mode()),
             gc_time_slice_ms_bits: AtomicU32::new(PRESET_BALANCED.gc_time_slice_ms.to_bits()),
+            dlss_mode: AtomicI32::new(PRESET_BALANCED.dlss_mode.as_raw()),
+            shadow_resolution_override: AtomicI32::new(default_shadow_res),
+            frame_settings_bits: AtomicU16::new(PRESET_BALANCED.frame_settings.to_bitmask()),
+            has_custom_frame_settings: AtomicBool::new(true),
+            dirty: AtomicBool::new(false),
         }
     }
 
@@ -138,6 +164,10 @@ impl OptConfig {
             .store(spec.throttle_reflection_probes, Ordering::Relaxed);
         self.set_gc_mode(spec.gc_mode);
         self.set_gc_time_slice_ms(spec.gc_time_slice_ms);
+        self.set_dlss_mode(spec.dlss_mode);
+        self.set_shadow_resolution_override(spec.shadow_resolution_override);
+        self.set_frame_settings(spec.frame_settings);
+        self.set_has_custom_frame_settings(true);
     }
 
     /// Reset optimizer toggles to vanilla-compatible defaults (paired with `RenderCommand::RestoreVanilla`).
@@ -153,6 +183,10 @@ impl OptConfig {
             .store(false, Ordering::Relaxed);
         self.set_gc_mode(GcMode::Auto);
         self.set_gc_time_slice_ms(DEFAULT_GC_TIME_SLICE_MS);
+        self.set_dlss_mode(DlssMode::Off);
+        self.set_shadow_resolution_override(None);
+        self.set_frame_settings(FrameSettingsState::all_vanilla_on());
+        self.set_has_custom_frame_settings(false);
     }
 
     /// Read configured non-nearest ship light fade cap in meters (`0.0` = vanilla).
@@ -211,6 +245,94 @@ impl OptConfig {
         };
         self.gc_time_slice_ms_bits
             .store(clamped.to_bits(), Ordering::Relaxed);
+    }
+
+    /// Read configured NVIDIA DLSS quality mode.
+    #[inline]
+    pub fn dlss_mode(&self) -> DlssMode {
+        DlssMode::from_raw(self.dlss_mode.load(Ordering::Relaxed))
+    }
+
+    /// Store desired NVIDIA DLSS quality mode.
+    #[inline]
+    pub fn set_dlss_mode(&self, mode: DlssMode) {
+        self.dlss_mode.store(mode.as_raw(), Ordering::Relaxed);
+    }
+
+    /// Read configured shadow resolution override (`None` = vanilla default, `Some(512..=2048)`).
+    #[inline]
+    pub fn shadow_resolution_override(&self) -> Option<i32> {
+        let raw = self.shadow_resolution_override.load(Ordering::Relaxed);
+        if raw > 0 {
+            Some(raw.clamp(512, 2048))
+        } else {
+            None
+        }
+    }
+
+    /// Store desired shadow resolution override (`None` = vanilla default; enforces `>= 512px`).
+    #[inline]
+    pub fn set_shadow_resolution_override(&self, res: Option<i32>) {
+        let raw = res.map_or(0, |px| px.clamp(512, 2048));
+        self.shadow_resolution_override
+            .store(raw, Ordering::Relaxed);
+    }
+
+    /// Read all 11 configured HDRP visual effect `FrameSettingsField` flags.
+    #[inline]
+    pub fn frame_settings(&self) -> FrameSettingsState {
+        FrameSettingsState::from_bitmask(self.frame_settings_bits.load(Ordering::Relaxed))
+    }
+
+    /// Overwrite all 11 configured HDRP visual effect `FrameSettingsField` flags.
+    #[inline]
+    pub fn set_frame_settings(&self, state: FrameSettingsState) {
+        self.frame_settings_bits
+            .store(state.to_bitmask(), Ordering::Relaxed);
+    }
+
+    /// Toggle a single HDRP visual effect flag and mark custom frame settings active.
+    #[inline]
+    pub fn set_frame_setting(&self, kind: FrameSettingKind, enabled: bool) {
+        let mask = kind.mask_bit();
+        if enabled {
+            self.frame_settings_bits.fetch_or(mask, Ordering::Relaxed);
+        } else {
+            self.frame_settings_bits.fetch_and(!mask, Ordering::Relaxed);
+        }
+        self.has_custom_frame_settings
+            .store(true, Ordering::Relaxed);
+    }
+
+    /// Whether configured `frame_settings` should be applied on scene load.
+    #[inline]
+    pub fn has_custom_frame_settings(&self) -> bool {
+        self.has_custom_frame_settings.load(Ordering::Relaxed)
+    }
+
+    /// Control whether `frame_settings` should be applied on scene load (`false` = vanilla untouched).
+    #[inline]
+    pub fn set_has_custom_frame_settings(&self, enabled: bool) {
+        self.has_custom_frame_settings
+            .store(enabled, Ordering::Relaxed);
+    }
+
+    /// Mark settings dirty so the Unity main thread persists `settings.json` after debounce.
+    #[inline]
+    pub fn mark_dirty(&self) {
+        self.dirty.store(true, Ordering::Release);
+    }
+
+    /// Check whether settings have unpersisted user edits.
+    #[inline]
+    pub fn is_dirty(&self) -> bool {
+        self.dirty.load(Ordering::Acquire)
+    }
+
+    /// Atomically clear and return whether settings were marked dirty.
+    #[inline]
+    pub fn take_dirty(&self) -> bool {
+        self.dirty.swap(false, Ordering::AcqRel)
     }
 
     /// Snapshot all atomic configuration flags for UI display and Markdown exports.

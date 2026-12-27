@@ -2,9 +2,10 @@
 
 use crate::gc_tuner::GcMode;
 use crate::rendering::{DlssMode, FrameSettingsState};
+use serde::{Deserialize, Serialize};
 
 /// High-level 1-click optimizer preset selection.
-#[derive(Debug, Copy, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[repr(i32)]
 pub enum OptPreset {
     /// Maximum visual fidelity with Smart Shadows, SECTR CullShadows fix, DetectOperables fix, and DLSS Quality.

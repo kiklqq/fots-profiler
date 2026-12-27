@@ -175,6 +175,68 @@ unsafe fn apply_preset_bundle(
     }
 }
 
+/// Re-apply all user-configured `OptPreset::Custom` rendering settings on scene load so custom
+/// HDRP Visual Effects, DLSS mode, Shadow Resolution, SECTR, Light Fade, and NPC optimizations
+/// never silently drop across scene transitions or restarts.
+unsafe fn apply_custom_bundle(
+    game: &MainThread,
+    module_base: usize,
+    st: &mut MainThreadRenderState,
+    now_sec: f64,
+) {
+    unsafe {
+        let cfg = optimizations::config();
+        let smart_shadows = cfg.smart_shadows_auto.load(Ordering::Relaxed);
+        let light_fade = cfg.light_fade_distance();
+        let sectr_off = cfg.sectr_cull_shadows_off.load(Ordering::Relaxed);
+        let shadow_res = cfg.shadow_resolution_override();
+        let dlss_mode = cfg.dlss_mode();
+        let custom_fx = cfg.has_custom_frame_settings();
+        let optimize_npcs = cfg.optimize_npcs.load(Ordering::Relaxed);
+
+        if smart_shadows {
+            apply_smart_shadows(game, module_base, st, now_sec, true);
+        } else {
+            if light_fade > 0.0 {
+                apply_light_fade_now(game, module_base, st, light_fade);
+            }
+            if sectr_off {
+                apply_sectr_cull_shadows(module_base, st, true, true);
+            }
+        }
+
+        if shadow_res.is_some() {
+            set_shadow_resolution(game, module_base, st, shadow_res, true);
+        } else {
+            st.snapshot.shadow_resolution_override = None;
+        }
+
+        if dlss_mode != DlssMode::Off {
+            set_dlss_mode(game, module_base, st, dlss_mode, true);
+        } else {
+            st.snapshot.dlss_mode = DlssMode::Off;
+        }
+
+        if custom_fx {
+            apply_frame_settings_state(game, module_base, st, cfg.frame_settings());
+        }
+
+        if optimize_npcs {
+            apply_optimize_npcs(game, st, true, true);
+        }
+
+        refresh_inspector(game, module_base, st);
+        st.snapshot.last_action = format!(
+            "Auto-applied Custom settings ({}, SECTR={}, fade={:.0}m, HDRP FX={})",
+            st.snapshot.dlss_status_label(),
+            st.snapshot.sectr_cull_shadows_disabled_count,
+            light_fade,
+            if custom_fx { "Custom" } else { "Vanilla" }
+        );
+        log::log_info("profiler-render", &st.snapshot.last_action);
+    }
+}
+
 unsafe fn restore_vanilla_bundle(
     game: &MainThread,
     module_base: usize,
@@ -226,21 +288,31 @@ unsafe fn execute_command(
                 restore_shadows_every_frame(game, module_base, st, false);
             }
             RenderCommand::SetShadowResolution(res_opt) => {
+                optimizations::config().set_shadow_resolution_override(res_opt);
                 set_shadow_resolution(game, module_base, st, res_opt, false);
             }
             RenderCommand::SetLightFadeDistance(meters) => {
+                optimizations::config().set_light_fade_distance(meters);
                 apply_light_fade_now(game, module_base, st, meters);
             }
             RenderCommand::SetSectrCullShadowsOff(disable) => {
+                optimizations::config()
+                    .sectr_cull_shadows_off
+                    .store(disable, Ordering::Relaxed);
                 apply_sectr_cull_shadows(module_base, st, disable, false);
             }
             RenderCommand::SetFrameSetting { field, enabled } => {
+                optimizations::config().set_frame_setting(field, enabled);
                 set_frame_setting(game, module_base, st, field, enabled);
             }
             RenderCommand::SetDlssMode(mode) => {
+                optimizations::config().set_dlss_mode(mode);
                 set_dlss_mode(game, module_base, st, mode, false);
             }
             RenderCommand::SetOptimizeNpcs(enabled) => {
+                optimizations::config()
+                    .optimize_npcs
+                    .store(enabled, Ordering::Relaxed);
                 apply_optimize_npcs(game, st, enabled, false);
             }
             RenderCommand::DisableOffscreenSkinning => {
@@ -333,12 +405,7 @@ pub unsafe fn process_on_main_thread(
                 if active_preset.spec().is_some() {
                     apply_preset_bundle(game, module_base, &mut st, active_preset, now_sec, true);
                 } else {
-                    if cfg.smart_shadows_auto.load(Ordering::Relaxed) {
-                        apply_smart_shadows(game, module_base, &mut st, now_sec, true);
-                    }
-                    if cfg.optimize_npcs.load(Ordering::Relaxed) {
-                        apply_optimize_npcs(game, &mut st, true, true);
-                    }
+                    apply_custom_bundle(game, module_base, &mut st, now_sec);
                 }
                 if cfg.auto_offscreen_skinning.load(Ordering::Relaxed) {
                     apply_disable_offscreen_skinning(module_base, &mut st, true);

@@ -153,12 +153,14 @@ pub fn on_main_thread_tick(game: &MainThread) {
         }
 
         let flags = optimizations::config().snapshot();
+        optimizations::poll_debounced_save(optimizations::config(), now_sec);
         stats::commit_frame(frame_dt_ms, now_sec, engine, flags, rendering_snap, gc_snap);
     });
 }
 
-/// Cleanly dispose `ProfilerRecorder` handles and remove optimization/probe hooks.
+/// Cleanly flush dirty settings, dispose `ProfilerRecorder` handles, and remove hooks.
 pub(crate) fn shutdown_runtime() {
+    optimizations::flush_if_dirty(optimizations::config());
     probes::dispose_recorders();
     probes::remove_hooks();
     optimizations::remove_hooks();

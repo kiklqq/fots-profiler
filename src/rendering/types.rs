@@ -1,6 +1,7 @@
 //! Pure-Rust rendering types, Smart Shadows nearest-N ranking, and scene auto-apply debounce.
 
 use crate::optimizations::OptPreset;
+use serde::{Deserialize, Serialize};
 
 /// Debounce delay after scene load / light array change so scene init completes before auto-apply.
 pub const AUTO_APPLY_DEBOUNCE_SEC: f64 = 1.0;
@@ -60,6 +61,24 @@ impl FrameSettingKind {
         }
     }
 
+    /// Compact `0..11` bitmask slot for atomic [`FrameSettingsState`] storage on `OptConfig`.
+    #[inline]
+    pub const fn mask_bit(self) -> u16 {
+        match self {
+            Self::Volumetrics => 1 << 0,
+            Self::ContactShadows => 1 << 1,
+            Self::Ssr => 1 << 2,
+            Self::Ssao => 1 << 3,
+            Self::SubsurfaceScattering => 1 << 4,
+            Self::LowResTransparent => 1 << 5,
+            Self::DepthPrepassWithDeferredRendering => 1 << 6,
+            Self::MotionBlur => 1 << 7,
+            Self::DepthOfField => 1 << 8,
+            Self::Decals => 1 << 9,
+            Self::Distortion => 1 << 10,
+        }
+    }
+
     #[inline]
     pub const fn label(self) -> &'static str {
         match self {
@@ -79,7 +98,8 @@ impl FrameSettingKind {
 }
 
 /// Snapshot of the 11 controlled HDRP visual effect `FrameSettingsField` flags.
-#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct FrameSettingsState {
     pub volumetrics: bool,
     pub contact_shadows: bool,
@@ -115,6 +135,66 @@ impl FrameSettingsState {
             depth_of_field: true,
             decals: true,
             distortion: true,
+        }
+    }
+
+    /// Pack all 11 HDRP visual effect flags into a compact `u16` bitmask for atomic storage.
+    #[inline]
+    pub const fn to_bitmask(self) -> u16 {
+        let mut bits = 0u16;
+        if self.volumetrics {
+            bits |= FrameSettingKind::Volumetrics.mask_bit();
+        }
+        if self.contact_shadows {
+            bits |= FrameSettingKind::ContactShadows.mask_bit();
+        }
+        if self.ssr {
+            bits |= FrameSettingKind::Ssr.mask_bit();
+        }
+        if self.ssao {
+            bits |= FrameSettingKind::Ssao.mask_bit();
+        }
+        if self.subsurface_scattering {
+            bits |= FrameSettingKind::SubsurfaceScattering.mask_bit();
+        }
+        if self.low_res_transparent {
+            bits |= FrameSettingKind::LowResTransparent.mask_bit();
+        }
+        if self.depth_prepass_with_deferred {
+            bits |= FrameSettingKind::DepthPrepassWithDeferredRendering.mask_bit();
+        }
+        if self.motion_blur {
+            bits |= FrameSettingKind::MotionBlur.mask_bit();
+        }
+        if self.depth_of_field {
+            bits |= FrameSettingKind::DepthOfField.mask_bit();
+        }
+        if self.decals {
+            bits |= FrameSettingKind::Decals.mask_bit();
+        }
+        if self.distortion {
+            bits |= FrameSettingKind::Distortion.mask_bit();
+        }
+        bits
+    }
+
+    /// Unpack all 11 HDRP visual effect flags from a `u16` bitmask produced by [`Self::to_bitmask`].
+    #[inline]
+    pub const fn from_bitmask(bits: u16) -> Self {
+        Self {
+            volumetrics: (bits & FrameSettingKind::Volumetrics.mask_bit()) != 0,
+            contact_shadows: (bits & FrameSettingKind::ContactShadows.mask_bit()) != 0,
+            ssr: (bits & FrameSettingKind::Ssr.mask_bit()) != 0,
+            ssao: (bits & FrameSettingKind::Ssao.mask_bit()) != 0,
+            subsurface_scattering: (bits & FrameSettingKind::SubsurfaceScattering.mask_bit()) != 0,
+            low_res_transparent: (bits & FrameSettingKind::LowResTransparent.mask_bit()) != 0,
+            depth_prepass_with_deferred: (bits
+                & FrameSettingKind::DepthPrepassWithDeferredRendering.mask_bit())
+                != 0,
+            motion_blur: (bits & FrameSettingKind::MotionBlur.mask_bit()) != 0,
+            depth_of_field: (bits & FrameSettingKind::DepthOfField.mask_bit()) != 0,
+            decals: (bits & FrameSettingKind::Decals.mask_bit()) != 0,
+            distortion: (bits & FrameSettingKind::Distortion.mask_bit()) != 0,
         }
     }
 
@@ -156,21 +236,37 @@ impl FrameSettingsState {
 }
 
 /// DLSS quality selection applied to `HDRenderPipelineAsset` + `HDAdditionalCameraData`.
-#[derive(Debug, Copy, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[repr(i32)]
 pub enum DlssMode {
     #[default]
-    Off,
+    Off = 0,
     /// `deepLearningSuperSamplingQuality = 2` (Maximum Quality).
-    Quality,
+    Quality = 1,
     /// `deepLearningSuperSamplingQuality = 1` (Balanced).
-    Balanced,
+    Balanced = 2,
     /// `deepLearningSuperSamplingQuality = 0` (Maximum Performance).
-    Performance,
+    Performance = 3,
 }
 
 impl DlssMode {
     /// UI display order: `Off` / `Quality` / `Balanced` / `Performance`.
     pub const ALL: [DlssMode; 4] = [Self::Off, Self::Quality, Self::Balanced, Self::Performance];
+
+    #[inline]
+    pub const fn as_raw(self) -> i32 {
+        self as i32
+    }
+
+    #[inline]
+    pub const fn from_raw(raw: i32) -> Self {
+        match raw {
+            1 => Self::Quality,
+            2 => Self::Balanced,
+            3 => Self::Performance,
+            _ => Self::Off,
+        }
+    }
 
     #[inline]
     pub const fn quality_value(self) -> Option<u32> {

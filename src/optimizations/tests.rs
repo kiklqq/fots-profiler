@@ -128,6 +128,13 @@ fn all_three_presets_match_spec_and_enforce_hard_invariants() {
         assert!((snap.light_fade_distance - spec.light_fade_distance).abs() < 1e-6);
         assert_eq!(snap.optimize_npcs, spec.optimize_npcs);
         assert!(!snap.auto_offscreen_skinning);
+        assert_eq!(cfg.dlss_mode(), spec.dlss_mode);
+        assert_eq!(
+            cfg.shadow_resolution_override(),
+            spec.shadow_resolution_override
+        );
+        assert_eq!(cfg.frame_settings(), spec.frame_settings);
+        assert!(cfg.has_custom_frame_settings());
     }
 
     cfg.restore_vanilla();
@@ -141,6 +148,13 @@ fn all_three_presets_match_spec_and_enforce_hard_invariants() {
     assert!(!v.throttle_reflection_probes);
     assert_eq!(v.gc_mode, GcMode::Auto);
     assert!((v.gc_time_slice_ms - DEFAULT_GC_TIME_SLICE_MS).abs() < 1e-6);
+    assert_eq!(cfg.dlss_mode(), DlssMode::Off);
+    assert_eq!(cfg.shadow_resolution_override(), None);
+    assert!(!cfg.has_custom_frame_settings());
+    assert_eq!(
+        cfg.frame_settings(),
+        crate::rendering::FrameSettingsState::all_vanilla_on()
+    );
 }
 
 #[test]

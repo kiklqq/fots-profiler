@@ -20,11 +20,13 @@ pub(super) fn draw_subtab_optimizer(ui: &mut Ui<'_>, snap: &UiSnapshot, cfg: &Op
         for preset in OptPreset::SELECTABLE {
             if ui.selectable_tab(preset.label(), active_preset == preset) {
                 cfg.apply_preset(preset);
+                cfg.mark_dirty();
                 rendering::enqueue(RenderCommand::ApplyPreset(preset));
             }
         }
         if ui.button("Restore Vanilla") {
             cfg.restore_vanilla();
+            cfg.mark_dirty();
             rendering::enqueue(RenderCommand::RestoreVanilla);
         }
     });
@@ -36,6 +38,7 @@ pub(super) fn draw_subtab_optimizer(ui: &mut Ui<'_>, snap: &UiSnapshot, cfg: &Op
         &cfg.smart_shadows_auto,
     ) {
         cfg.set_preset(OptPreset::Custom);
+        cfg.mark_dirty();
         if cfg.smart_shadows_auto.load(Ordering::Relaxed) {
             rendering::enqueue(RenderCommand::ApplySmartShadowsNow);
         }
@@ -49,6 +52,7 @@ pub(super) fn draw_subtab_optimizer(ui: &mut Ui<'_>, snap: &UiSnapshot, cfg: &Op
         cfg.set_preset(OptPreset::Custom);
         cfg.smart_shadows_nearest_n
             .store(nearest_n.clamp(0, 4), Ordering::Relaxed);
+        cfg.mark_dirty();
     }
 
     let mut light_fade = cfg.light_fade_distance();
@@ -59,6 +63,7 @@ pub(super) fn draw_subtab_optimizer(ui: &mut Ui<'_>, snap: &UiSnapshot, cfg: &Op
     ) {
         cfg.set_preset(OptPreset::Custom);
         cfg.set_light_fade_distance(light_fade);
+        cfg.mark_dirty();
         rendering::enqueue(RenderCommand::SetLightFadeDistance(light_fade));
     }
 
@@ -67,6 +72,7 @@ pub(super) fn draw_subtab_optimizer(ui: &mut Ui<'_>, snap: &UiSnapshot, cfg: &Op
         &cfg.sectr_cull_shadows_off,
     ) {
         cfg.set_preset(OptPreset::Custom);
+        cfg.mark_dirty();
         let disable = cfg.sectr_cull_shadows_off.load(Ordering::Relaxed);
         rendering::enqueue(RenderCommand::SetSectrCullShadowsOff(disable));
     }
@@ -88,6 +94,10 @@ pub(super) fn draw_subtab_optimizer(ui: &mut Ui<'_>, snap: &UiSnapshot, cfg: &Op
         }
         if ui.button("Restore Vanilla (EveryFrame)") {
             cfg.set_preset(OptPreset::Custom);
+            cfg.smart_shadows_auto.store(false, Ordering::Relaxed);
+            cfg.sectr_cull_shadows_off.store(false, Ordering::Relaxed);
+            cfg.set_light_fade_distance(0.0);
+            cfg.mark_dirty();
             rendering::enqueue(RenderCommand::RestoreShadowsEveryFrame);
         }
         if ui.button("Refresh") {
@@ -95,6 +105,7 @@ pub(super) fn draw_subtab_optimizer(ui: &mut Ui<'_>, snap: &UiSnapshot, cfg: &Op
         }
     });
 
+    let configured_shadow_res = cfg.shadow_resolution_override();
     ui.horizontal(|ui| {
         ui.label("Shadow Resolution:");
         for (opt, label) in [
@@ -102,8 +113,10 @@ pub(super) fn draw_subtab_optimizer(ui: &mut Ui<'_>, snap: &UiSnapshot, cfg: &Op
             (Some(512i32), "512"),
             (Some(1024i32), "1024"),
         ] {
-            if ui.selectable_tab(label, r.shadow_resolution_override == opt) {
+            if ui.selectable_tab(label, configured_shadow_res == opt) {
                 cfg.set_preset(OptPreset::Custom);
+                cfg.set_shadow_resolution_override(opt);
+                cfg.mark_dirty();
                 rendering::enqueue(RenderCommand::SetShadowResolution(opt));
             }
         }
@@ -116,9 +129,11 @@ pub(super) fn draw_subtab_optimizer(ui: &mut Ui<'_>, snap: &UiSnapshot, cfg: &Op
         if ui.atomic_checkbox(
             "Auto Disable Offscreen Skinning (after scene load)",
             &cfg.auto_offscreen_skinning,
-        ) && cfg.auto_offscreen_skinning.load(Ordering::Relaxed)
-        {
-            rendering::enqueue(RenderCommand::DisableOffscreenSkinning);
+        ) {
+            cfg.mark_dirty();
+            if cfg.auto_offscreen_skinning.load(Ordering::Relaxed) {
+                rendering::enqueue(RenderCommand::DisableOffscreenSkinning);
+            }
         }
         if ui.button("Apply Now") {
             rendering::enqueue(RenderCommand::DisableOffscreenSkinning);
@@ -141,10 +156,13 @@ pub(super) fn draw_subtab_optimizer(ui: &mut Ui<'_>, snap: &UiSnapshot, cfg: &Op
             ui.label(&status);
         }
     });
+    let configured_dlss = cfg.dlss_mode();
     ui.horizontal(|ui| {
         for mode in DlssMode::ALL {
-            if ui.selectable_tab(mode.label(), r.dlss_mode == mode) {
+            if ui.selectable_tab(mode.label(), configured_dlss == mode) {
                 cfg.set_preset(OptPreset::Custom);
+                cfg.set_dlss_mode(mode);
+                cfg.mark_dirty();
                 rendering::enqueue(RenderCommand::SetDlssMode(mode));
             }
         }
@@ -153,10 +171,13 @@ pub(super) fn draw_subtab_optimizer(ui: &mut Ui<'_>, snap: &UiSnapshot, cfg: &Op
     ui.separator();
 
     ui.heading("4. HDRP Visual Effects");
+    let configured_fx = cfg.frame_settings();
     for kind in FrameSettingKind::ALL {
-        let mut enabled = r.frame_settings.get(kind);
+        let mut enabled = configured_fx.get(kind);
         if ui.checkbox(kind.label(), &mut enabled) {
             cfg.set_preset(OptPreset::Custom);
+            cfg.set_frame_setting(kind, enabled);
+            cfg.mark_dirty();
             rendering::enqueue(RenderCommand::SetFrameSetting {
                 field: kind,
                 enabled,
@@ -172,9 +193,11 @@ pub(super) fn draw_subtab_optimizer(ui: &mut Ui<'_>, snap: &UiSnapshot, cfg: &Op
         &cfg.fix_detect_operables,
     ) {
         cfg.set_preset(OptPreset::Custom);
+        cfg.mark_dirty();
     }
     if ui.atomic_checkbox("Optimize NPCs (PlayerManager)", &cfg.optimize_npcs) {
         cfg.set_preset(OptPreset::Custom);
+        cfg.mark_dirty();
         let en = cfg.optimize_npcs.load(Ordering::Relaxed);
         rendering::enqueue(RenderCommand::SetOptimizeNpcs(en));
     }
@@ -185,14 +208,24 @@ pub(super) fn draw_subtab_optimizer(ui: &mut Ui<'_>, snap: &UiSnapshot, cfg: &Op
             .store(disable_logs, Ordering::Relaxed);
         cfg.drop_unity_exception_logs
             .store(disable_logs, Ordering::Relaxed);
+        cfg.mark_dirty();
     }
-    ui.atomic_checkbox("Silence Grove.BTBase::Print", &cfg.silence_grove_bt_print);
-    ui.atomic_checkbox("Fix WatchFiles", &cfg.skip_missing_watchfiles);
-    ui.atomic_checkbox("High Background Load Priority", &cfg.high_bg_load_priority);
+    if ui.atomic_checkbox("Silence Grove.BTBase::Print", &cfg.silence_grove_bt_print) {
+        cfg.mark_dirty();
+    }
+    if ui.atomic_checkbox("Fix WatchFiles", &cfg.skip_missing_watchfiles) {
+        cfg.mark_dirty();
+    }
+    if ui.atomic_checkbox("High Background Load Priority", &cfg.high_bg_load_priority) {
+        cfg.mark_dirty();
+    }
     if ui.atomic_checkbox("Throttle ReflectionProbes", &cfg.throttle_reflection_probes) {
         cfg.set_preset(OptPreset::Custom);
+        cfg.mark_dirty();
     }
-    ui.atomic_checkbox("Prefetch Actors Asset", &cfg.prefetch_actors_asset);
+    if ui.atomic_checkbox("Prefetch Actors Asset", &cfg.prefetch_actors_asset) {
+        cfg.mark_dirty();
+    }
 
     ui.separator();
     ui.heading("6. Garbage Collector (Boehm)");
@@ -203,6 +236,7 @@ pub(super) fn draw_subtab_optimizer(ui: &mut Ui<'_>, snap: &UiSnapshot, cfg: &Op
             if ui.selectable_tab(mode.label(), cur_gc_mode == mode) {
                 cfg.set_preset(OptPreset::Custom);
                 cfg.set_gc_mode(mode);
+                cfg.mark_dirty();
             }
         }
     });
@@ -216,6 +250,7 @@ pub(super) fn draw_subtab_optimizer(ui: &mut Ui<'_>, snap: &UiSnapshot, cfg: &Op
     ) {
         cfg.set_preset(OptPreset::Custom);
         cfg.set_gc_time_slice_ms(gc_slice_ms);
+        cfg.mark_dirty();
     }
     if let Some(gc) = snap.gc {
         let inc = if gc.incremental { "ON" } else { "OFF" };
