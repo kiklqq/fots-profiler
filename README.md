@@ -10,6 +10,12 @@ Performance booster, **NVIDIA DLSS unlocker**, and live FPS monitor for **Flight
 2. Download `profiler.dll` from the **[Latest Release](https://github.com/kiklqq/fots-profiler/releases/latest)** and place it in `<GameFolder>/Mods/profiler.dll`.
 3. Launch **`FotS_Modded.exe`** and press **`F9`** to open the **Profiler** tab.
 
+## Screenshots
+
+| Overview (FPS, frame graph & DLSS) | Optimizer (Smart Shadows, DLSS & HDRP FX) |
+|---|---|
+| ![Profiler Overview tab](docs/images/profiler-overview.jpg) | ![Profiler Optimizer tab](docs/images/profiler-optimizer.jpg) |
+
 ## Features
 
 - **NVIDIA DLSS Unlock (RTX GPUs):** Enables native in-game **NVIDIA DLSS** with live **`Off` / `Quality` / `Balanced` / `Performance`** switching — also enabled automatically by the 1-click optimization presets (`Quality` & `Balanced` use DLSS Quality; `Performance` uses DLSS Performance).
