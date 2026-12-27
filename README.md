@@ -14,7 +14,7 @@ Performance booster, **NVIDIA DLSS unlocker**, and live FPS monitor for **Flight
 
 | Overview (FPS, frame graph & DLSS) | Optimizer (Smart Shadows, DLSS & HDRP FX) |
 |---|---|
-| ![Profiler Overview tab](docs/images/profiler-overview.jpg) | ![Profiler Optimizer tab](docs/images/profiler-optimizer.jpg) |
+| ![Profiler Overview tab](docs/images/profiler-overview.png) | ![Profiler Optimizer tab](docs/images/profiler-optimizer.png) |
 
 ## Features
 
